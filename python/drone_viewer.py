@@ -1,6 +1,6 @@
 """
 Live viewer and recorder for both ESP32s:
-  Board 1: mic_logger.ino   (4x MAX4466, 8000 Hz)
+  Board 1: mic_logger.ino   (4x MAX4466, 5000 Hz)
   Board 2: accel_logger.ino (4x ADXL335, 2000 Hz)
 
 Install:  pip install pyserial numpy matplotlib
@@ -58,7 +58,7 @@ ACC_CH = [f"accel{a}_{ax}" for a in range(1, 5) for ax in "xyz"]
 
 # Rates must match SAMPLE_RATE_HZ in each .ino
 BOARDS = {
-    1: {"name": "mic", "rate": 8000, "channels": MIC_CH},
+    1: {"name": "mic", "rate": 5000, "channels": MIC_CH},
     2: {"name": "accel", "rate": 2000, "channels": ACC_CH},
 }
 
@@ -630,6 +630,8 @@ class Viewer:
                 continue
             mr = r.measured_rate()
             rate = f"{mr:.0f} Hz" if mr else "..."
+            if mr and abs(mr - r.rate) > 0.02 * r.rate:
+                rate += f" (SLOW, expected {r.rate})"
             parts.append(f"{cfg['name']} {r.port} {rate}, gaps {r.seq_gaps}/{r.time_gaps}")
         head = f"REC {time.perf_counter() - self.rec_t0:.1f} s  |  " if self.recording else "LIVE  |  "
         if t_end is not None:

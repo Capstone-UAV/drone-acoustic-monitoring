@@ -6,7 +6,7 @@ Data collection code for the acoustic UAV health monitoring test rig (UC Applied
 
 | Board | Sketch | Sensors | Rate |
 |---|---|---|---|
-| ESP32 #1 | `arduino/mic_logger` | 4x MAX4466 microphones | 8000 Hz per mic |
+| ESP32 #1 | `arduino/mic_logger` | 4x MAX4466 microphones | 5000 Hz per mic |
 | ESP32 #2 | `arduino/accel_logger` | 4x ADXL335 accelerometers (X, Y, Z) | 2000 Hz per axis |
 
 Each of the 4 arms carries one mic and one accelerometer, mounted in the same spot on every arm. Mic N and accelerometer N are on arm N.

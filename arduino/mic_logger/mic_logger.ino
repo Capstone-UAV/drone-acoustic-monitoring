@@ -21,7 +21,7 @@
 // ---------------- Settings ----------------
 constexpr uint8_t  BOARD_ID          = 1;
 constexpr uint8_t  PINS[]            = {36, 39, 34, 35};
-constexpr uint32_t SAMPLE_RATE_HZ    = 8000;   // per channel
+constexpr uint32_t SAMPLE_RATE_HZ    = 5000;   // per channel; 4 analogReads take ~165 us, so 8000 can't keep up
 constexpr uint16_t SAMPLES_PER_BLOCK = 64;
 constexpr uint32_t BAUD              = 921600;
 constexpr int      NUM_BLOCKS        = 8;       // buffer pool size

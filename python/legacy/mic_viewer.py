@@ -28,7 +28,7 @@ from matplotlib.widgets import Button, TextBox
 
 MAGIC = b"\xA5\x5A"
 HDR = struct.Struct("<2sBBHII")  # magic, boardId, numCh, samplesPerBlock, seq, tStartUs
-SAMPLE_RATE = 8000               # must match SAMPLE_RATE_HZ in the .ino
+SAMPLE_RATE = 5000               # must match SAMPLE_RATE_HZ in the .ino
 MIC_NAMES = ["mic1_under_angled", "mic2_under_up", "mic3_side_inward", "mic4_above_down"]
 DEFAULT_WINDOW_S = 1.0
 MAX_WINDOW_S = 60.0

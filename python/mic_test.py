@@ -26,7 +26,7 @@ MAGIC = b"\xA5\x5A"
 HDR = struct.Struct("<2sBBHII")  # magic, boardId, numCh, samplesPerBlock, seq, tStartUs
 BOARD_ID = 1
 NUM_CH = 4
-RATE = 8000  # must match SAMPLE_RATE_HZ in mic_logger.ino
+RATE = 5000  # must match SAMPLE_RATE_HZ in mic_logger.ino
 BAUD = 921600
 MAX_DRAW_PTS = 4000  # per line, keeps the window responsive
 
