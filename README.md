@@ -35,6 +35,19 @@ On the rig laptop the mic board is **COM9** and the accelerometer board is **COM
 
 Pins are set in the table at the top of `accel_logger.ino`. Only analog pins work, and the sketch will not compile if a pin is invalid or used twice. Mic pins are set in `PINS[]` at the top of `mic_logger.ino`.
 
+### Sample rates
+
+Each `analogRead` takes about 41 us on the ESP32 (arduino-esp32 3.3.7), so a board can only sample as fast as its pins can be read in turn:
+
+| Board | Reads per sample | Time per sample | Budget at set rate |
+|---|---|---|---|
+| Mic | 4 | ~165 us | 200 us at 5000 Hz |
+| Accel | 12 | ~490 us | 500 us at 2000 Hz |
+
+The mic board used to run at 8000 Hz but could only deliver about 6060 samples/s, which made the live mic trace drift left and mislabelled the recordings. Mic recordings made before the switch to 5000 Hz should not be used. Going above these rates needs the ESP32's continuous (DMA) ADC mode, not a bigger number in the sketch.
+
+If you change a rate, change it in both places: `SAMPLE_RATE_HZ` in the sketch, and the matching rate in `python/drone_viewer.py` (`BOARDS`) plus `RATE` in `python/mic_test.py` or `python/accel_test.py`.
+
 ## Sketches
 
 - `arduino/mic_logger` and `arduino/accel_logger`: the main loggers. Set `DEBUG_PLOTTER 1` to check wiring in the Arduino Serial Plotter, and `0` for normal use with the Python viewer. In normal mode the Serial Monitor shows garbage characters, which is expected (the data is binary).
@@ -58,6 +71,7 @@ Plug in both boards and close the Arduino Serial Monitor first. The script uses 
   - optional WAV (one per mic) and NPZ
   - `meta.json`: start time, label, sample counts, gap counts
 - **Save image** / **Export window**: PNG or CSV of what is on screen
+- **Status line** (top): measured rate per board and `gaps A/B`. A = packets lost on USB, B = times the ESP32 fell behind and skipped. Both should stay at 0. A board running more than 2% off its expected rate shows `(SLOW, expected …)`.
 
 Mic and accelerometer files share the same `time_s` clock, so they line up.
 
