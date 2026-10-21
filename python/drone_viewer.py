@@ -36,7 +36,6 @@ import argparse
 import json
 import os
 import re
-import struct
 import threading
 import time
 import wave
@@ -50,8 +49,7 @@ import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from matplotlib.widgets import Button, CheckButtons, TextBox
 
-MAGIC = b"\xA5\x5A"
-HDR = struct.Struct("<2sBBHII")  # magic, boardId, numCh, samplesPerBlock, seq, tStartUs
+from packets import OLD_FIRMWARE_MSG, Parser
 
 MIC_CH = [f"mic{m}_arm{m}" for m in range(1, 5)]
 ACC_CH = [f"accel{a}_{ax}" for a in range(1, 5) for ax in "xyz"]
@@ -99,38 +97,26 @@ class Reader(threading.Thread):
         self.last_seq = None
         self.last_t = None
         self.elapsed_us = 0
-        self.seq_gaps = 0      # packets lost or corrupted on the USB link
+        self.parser = Parser()
+        self.seq_gaps = 0      # packets missing from the sequence (lost or rejected)
         self.time_gaps = 0     # ESP32 fell behind and skipped time
         self.error = None
         self.rec = None
         self.rec_start = 0
-        self.rec_gaps0 = (0, 0)
+        self.rec_gaps0 = (0, 0, 0)
         self.stop_flag = False
 
+    @property
+    def corrupt(self):
+        return self.parser.corrupt
+
     def run(self):
-        buf = bytearray()
         try:
             while not self.stop_flag:
-                buf += self.ser.read(max(4096, self.ser.in_waiting))
-                while True:
-                    i = buf.find(MAGIC)
-                    if i < 0:
-                        del buf[:-1]
-                        break
-                    if i > 0:
-                        del buf[:i]
-                    if len(buf) < HDR.size:
-                        break
-                    _, board, nch, spb, seq, t = HDR.unpack_from(buf)
-                    if not (1 <= nch <= 16 and 1 <= spb <= 1024):
-                        del buf[:2]  # false match (boot text etc.), skip it
-                        continue
-                    size = HDR.size + spb * nch * 2
-                    if len(buf) < size:
-                        break
-                    data = np.frombuffer(bytes(buf[HDR.size:size]), dtype="<u2").reshape(spb, nch)
-                    del buf[:size]
-                    self._add(board, nch, spb, seq, t, data)
+                for pk in self.parser.feed(self.ser.read(max(4096, self.ser.in_waiting))):
+                    self._add(pk.board, pk.nch, pk.spb, pk.seq, pk.t_us, pk.data)
+                if self.parser.old_firmware and self.board_id is None:
+                    self.error = f"{self.port}: {OLD_FIRMWARE_MSG}"
         except serial.SerialException as e:
             self.error = f"{self.port} disconnected: {e}"
         finally:
@@ -196,7 +182,7 @@ class Reader(threading.Thread):
         with self.lock:
             self.rec = []
             self.rec_start = self.n_samples
-            self.rec_gaps0 = (self.seq_gaps, self.time_gaps)
+            self.rec_gaps0 = (self.seq_gaps, self.time_gaps, self.corrupt)
 
     def stop_rec(self):
         with self.lock:
@@ -208,6 +194,7 @@ class Reader(threading.Thread):
                 "data": data,
                 "seq_gaps": self.seq_gaps - self.rec_gaps0[0],
                 "time_gaps": self.time_gaps - self.rec_gaps0[1],
+                "corrupt_blocks": self.corrupt - self.rec_gaps0[2],
             }
 
 
@@ -582,6 +569,7 @@ class Viewer:
                     "channels": cfg["channels"], "samples": int(len(x)),
                     "duration_s": round(len(x) / r.rate, 3), "start_time_s": round(t0, 6),
                     "seq_gaps": res["seq_gaps"], "time_gaps": res["time_gaps"],
+                    "corrupt_blocks": res["corrupt_blocks"],
                 }
             if npz:
                 np.savez(os.path.join(folder, "data.npz"), **npz)
@@ -634,7 +622,7 @@ class Viewer:
             rate = f"{mr:.0f} Hz" if mr else "..."
             if mr and abs(mr - r.rate) > 0.02 * r.rate:
                 rate += f" (SLOW, expected {r.rate})"
-            parts.append(f"{cfg['name']} {r.port} {rate}, gaps {r.seq_gaps}/{r.time_gaps}")
+            parts.append(f"{cfg['name']} {r.port} {rate}, gaps {r.seq_gaps}/{r.time_gaps}, bad {r.corrupt}")
         head = f"REC {time.perf_counter() - self.rec_t0:.1f} s  |  " if self.recording else "LIVE  |  "
         if t_end is not None:
             head += f"t = {t_end:.1f} s  |  "

@@ -8,13 +8,14 @@
 // Mic 4 (arm 4) -> GPIO35
 //
 // Packet format (little-endian), one packet per block:
-//   uint8  magic[2]       0xA5 0x5A
+//   uint8  magic[2]       0xA5 0x5B
 //   uint8  boardId
 //   uint8  numCh
 //   uint16 samplesPerBlock
 //   uint32 seq            block counter
 //   uint32 tStartUs       micros() at first sample of the block
 //   uint16 data[samplesPerBlock * numCh]   interleaved: s0c0 s0c1 s0c2 s0c3 s1c0 ...
+//   uint16 crc            CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over all bytes above
 
 #include <Arduino.h>
 
@@ -42,6 +43,7 @@ struct __attribute__((packed)) Block {
   uint32_t seq;
   uint32_t tStartUs;
   uint16_t data[SAMPLES_PER_BLOCK * NUM_CH];
+  uint16_t crc;  // CRC-16/CCITT-FALSE over every byte before it
 };
 
 static Block blocks[NUM_BLOCKS];
@@ -49,11 +51,23 @@ static QueueHandle_t freeQ;
 static QueueHandle_t fullQ;
 static uint32_t seqCounter = 0;
 
+// Same as Python's binascii.crc_hqx(data, 0xFFFF). Lets the PC drop packets
+// that lost or flipped bytes on USB instead of saving them as huge spikes.
+static uint16_t crc16(const uint8_t *p, size_t n) {
+  uint16_t crc = 0xFFFF;
+  while (n--) {
+    crc ^= (uint16_t)(*p++) << 8;
+    for (uint8_t i = 0; i < 8; i++) crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  return crc;
+}
+
 // Runs on core 0: sends finished blocks so sampling on core 1 is not interrupted
 void senderTask(void *) {
   uint8_t idx;
   for (;;) {
     if (xQueueReceive(fullQ, &idx, portMAX_DELAY) == pdTRUE) {
+      blocks[idx].crc = crc16(reinterpret_cast<const uint8_t *>(&blocks[idx]), offsetof(Block, crc));
       Serial.write(reinterpret_cast<uint8_t *>(&blocks[idx]), sizeof(Block));
       xQueueSend(freeQ, &idx, portMAX_DELAY);
     }
@@ -72,7 +86,7 @@ void setup() {
   fullQ = xQueueCreate(NUM_BLOCKS, sizeof(uint8_t));
   for (uint8_t i = 0; i < NUM_BLOCKS; i++) {
     blocks[i].magic[0] = 0xA5;
-    blocks[i].magic[1] = 0x5A;
+    blocks[i].magic[1] = 0x5B;  // 0x5A was the old format without CRC
     blocks[i].boardId = BOARD_ID;
     blocks[i].numCh = NUM_CH;
     blocks[i].samplesPerBlock = SAMPLES_PER_BLOCK;

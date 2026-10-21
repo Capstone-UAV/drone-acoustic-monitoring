@@ -12,7 +12,6 @@ Run:      python mic_test.py              (finds the board on its own)
 from __future__ import annotations
 
 import argparse
-import struct
 import threading
 import time
 
@@ -22,8 +21,8 @@ import serial
 from matplotlib.animation import FuncAnimation
 from serial.tools import list_ports
 
-MAGIC = b"\xA5\x5A"
-HDR = struct.Struct("<2sBBHII")  # magic, boardId, numCh, samplesPerBlock, seq, tStartUs
+from packets import OLD_FIRMWARE_MSG, Parser
+
 BOARD_ID = 1
 NUM_CH = 4
 RATE = 5000  # must match SAMPLE_RATE_HZ in mic_logger.ino
@@ -39,32 +38,17 @@ class Reader(threading.Thread):
         self.lock = threading.Lock()
         self.packets = 0
         self.error = None
+        self.parser = Parser()
 
     def run(self) -> None:
-        buf = bytearray()
         try:
             while True:
-                buf += self.ser.read(4096)
-                while True:
-                    i = buf.find(MAGIC)
-                    if i < 0:
-                        del buf[:-1]
-                        break
-                    del buf[:i]
-                    if len(buf) < HDR.size:
-                        break
-                    _, board, nch, spb, _, _ = HDR.unpack_from(buf)
-                    if board != BOARD_ID or nch != NUM_CH or not 1 <= spb <= 1024:
-                        del buf[:2]  # boot text or a false match
+                for pk in self.parser.feed(self.ser.read(max(4096, self.ser.in_waiting))):
+                    if pk.board != BOARD_ID or pk.nch != NUM_CH:
                         continue
-                    size = HDR.size + spb * nch * 2
-                    if len(buf) < size:
-                        break
-                    block = np.frombuffer(bytes(buf[HDR.size:size]), dtype="<u2").reshape(spb, nch)
-                    del buf[:size]
                     with self.lock:
-                        self.data = np.roll(self.data, -spb, axis=0)
-                        self.data[-spb:] = block
+                        self.data = np.roll(self.data, -pk.spb, axis=0)
+                        self.data[-pk.spb:] = pk.data
                         self.packets += 1
         except serial.SerialException as e:
             self.error = str(e)
@@ -76,16 +60,13 @@ class Reader(threading.Thread):
 
 def is_mic_board(ser: serial.Serial, wait_s: float = 3.0) -> bool:
     """True if this port sends mic_logger packets (opening the port resets the ESP32, so wait)."""
-    buf = bytearray()
+    parser = Parser()
     end = time.time() + wait_s
     while time.time() < end:
-        buf += ser.read(4096)
-        i = buf.find(MAGIC)
-        while 0 <= i <= len(buf) - HDR.size:
-            _, board, nch, _, _, _ = HDR.unpack_from(buf, i)
-            if board == BOARD_ID and nch == NUM_CH:
-                return True
-            i = buf.find(MAGIC, i + 2)
+        if any(pk.board == BOARD_ID and pk.nch == NUM_CH for pk in parser.feed(ser.read(4096))):
+            return True
+    if parser.old_firmware:
+        print(f"  {OLD_FIRMWARE_MSG}")
     return False
 
 
@@ -141,7 +122,7 @@ def main() -> None:
             ax.set_ylim(lo - pad, hi + pad)
             lab.set_text(f"peak-to-peak {hi - lo:.0f}   avg {y.mean():.0f}")
         rate = packets * 64 / max(time.time() - start, 1e-6)
-        status = reader.error or f"~{rate:.0f} samples/s per mic (expect {RATE})"
+        status = reader.error or f"~{rate:.0f} samples/s per mic (expect {RATE}), bad blocks {reader.parser.corrupt}"
         title.set_text(f"Mics, raw counts   |   {status}")
         return lines + labels
 

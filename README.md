@@ -53,6 +53,14 @@ If you change a rate, change it in both places: `SAMPLE_RATE_HZ` in the sketch, 
 - `arduino/mic_logger` and `arduino/accel_logger`: the main loggers. Set `DEBUG_PLOTTER 1` to check wiring in the Arduino Serial Plotter, and `0` for normal use with the Python viewer. In normal mode the Serial Monitor shows garbage characters, which is expected (the data is binary).
 - `arduino/accel_single_test`: reads one accelerometer at 115200 baud for checking pins one at a time.
 
+### Packet format and CRC
+
+Each block is 64 samples of every channel, sent as one packet: header (`A5 5B`, board ID, channel count, samples per block, sequence number, ESP32 timestamp), the raw 12-bit samples, then a **CRC-16** (CCITT-FALSE, the same as Python's `binascii.crc_hqx(data, 0xFFFF)`). The parser lives in `python/packets.py` and every viewer uses it.
+
+A packet that fails its CRC, or holds a value above 4095, is dropped and counted as a bad block instead of being saved. Before the CRC existed, a single byte lost on USB shifted a whole packet and showed up as spikes up to 65535 on every mic at once.
+
+**Both boards must run the current sketches.** Old firmware (header `A5 5A`, no CRC) is rejected, and the viewer says `board runs old firmware (no CRC), upload the current sketch`.
+
 ## Python viewer
 
 ```
@@ -69,9 +77,9 @@ Plug in both boards and close the Arduino Serial Monitor first. The script uses 
 - **Record / Stop recording**: saves the full run to `recordings/<session>/rec_<time>_<label>/`
   - `mic.csv`, `accel.csv`: raw ADC values for every channel and axis (`micN_armN`, `accelN_x/y/z`), plus `time_s` and `accelN_vib` columns
   - optional WAV (one per mic) and NPZ
-  - `meta.json`: start time, label, sample counts, gap counts
+  - `meta.json`: start time, label, sample counts, gap counts, `corrupt_blocks`
 - **Save image** / **Export window**: PNG or CSV of what is on screen
-- **Status line** (top): measured rate per board and `gaps A/B`. A = packets lost on USB, B = times the ESP32 fell behind and skipped. Both should stay at 0. A board running more than 2% off its expected rate shows `(SLOW, expected …)`.
+- **Status line** (top): measured rate per board, `gaps A/B` and `bad C`. A = blocks missing from the sequence (lost on USB or rejected), B = times the ESP32 timestamps jumped, C = blocks rejected by the CRC check. All should stay at 0; a rising `bad` count means the USB link is dropping or corrupting bytes (cable, port, hub, or noise near the motor wires). A board running more than 2% off its expected rate shows `(SLOW, expected …)`.
 
 Mic and accelerometer files share the same `time_s` clock, so they line up.
 
@@ -86,4 +94,4 @@ uv run --with pyserial --with numpy --with matplotlib python python/mic_test.py 
 
 Both find their board on their own, or take `--port COM10` / `--port COM9`. Tilt an arm (accelerometer) or clap near it (mic) and check that the matching plot moves. Tapping shakes the whole frame, so several plots move; tilting one sensor is the cleaner test.
 
-`python/legacy/mic_viewer.py` is the earlier mic-only viewer.
+`python/legacy/mic_viewer.py` is the earlier mic-only viewer. It only understands the old packet format without CRC, so it does not work with the current sketches.

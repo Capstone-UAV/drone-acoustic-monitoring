@@ -1,6 +1,9 @@
 """
 Live viewer for mic_logger.ino (ESP32 #1, 4x MAX4466).
 
+LEGACY: only reads the old packet format (magic A5 5A, no CRC). The current
+sketches send A5 5B + CRC, so use drone_viewer.py or mic_test.py instead.
+
 Install:  pip install pyserial numpy matplotlib
 Run:      python mic_viewer.py --label bench_test
 
