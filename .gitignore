@@ -4,9 +4,6 @@ venv/
 __pycache__/
 *.pyc
 
-# Recorded data (large, keep out of git)
-recordings/
-
 # Editor / OS
 .vscode/
 .DS_Store

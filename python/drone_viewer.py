@@ -387,9 +387,11 @@ class Viewer:
         self.btn_win = Button(f.add_axes([0.13, 0.012, 0.11, 0.035]), "Export window")
         self.btn_rec = Button(f.add_axes([0.25, 0.012, 0.12, 0.035]), "Record")
         self.chk = CheckButtons(f.add_axes([0.85, 0.005, 0.12, 0.10]),
-                                ["CSV", "WAV", "NPZ"], [True, False, False])
+                                ["CSV", "WAV", "NPZ"], [True, False, False],
+                                useblit=False)  # draw ticks into the full redraw, or the live plot hides them
         self.chk_auto = CheckButtons(f.add_axes([0.70, 0.005, 0.13, 0.055]),
-                                     ["Auto mic Y", "Auto accel Y"], [True, True])
+                                     ["Auto mic Y", "Auto accel Y"], [True, True],
+                                     useblit=False)
         self.chk_auto.on_clicked(self.toggle_auto)
 
         self.tb_win.on_submit(self.set_window)
