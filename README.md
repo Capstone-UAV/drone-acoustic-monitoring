@@ -9,27 +9,31 @@ Data collection code for the acoustic UAV health monitoring test rig (UC Applied
 | ESP32 #1 | `arduino/mic_logger` | 4x MAX4466 microphones | 8000 Hz per mic |
 | ESP32 #2 | `arduino/accel_logger` | 4x ADXL335 accelerometers (X, Y, Z) | 2000 Hz per axis |
 
+Each of the 4 arms carries one mic and one accelerometer, mounted in the same spot on every arm. Mic N and accelerometer N are on arm N.
+
 Board type in Arduino IDE: **ESP32 Dev Module**. All sensors: VCC to 3V3, GND to GND.
 
-### Mic pins (ESP32 #1)
+On the rig laptop the mic board is **COM9** and the accelerometer board is **COM10**. The boards identify themselves, so other ports also work.
+
+### Mic pins (ESP32 #1, COM9)
 
 | Mic | Position | Pin |
 |---|---|---|
-| 1 | Under prop, angled at motor | GPIO36 (VP) |
-| 2 | Under prop, facing up | GPIO39 (VN) |
-| 3 | Side, facing inward | GPIO34 |
-| 4 | Above prop, facing down | GPIO35 |
+| 1 | Arm 1 | GPIO36 (VP) |
+| 2 | Arm 2 | GPIO39 (VN) |
+| 3 | Arm 3 | GPIO34 |
+| 4 | Arm 4 | GPIO35 |
 
-### Accelerometer pins (ESP32 #2)
+### Accelerometer pins (ESP32 #2, COM10)
 
 | Accel | X | Y | Z |
 |---|---|---|---|
-| 1 | 36 (VP) | 39 (VN) | 34 |
+| 1 | 14 | 13 | 4 (D4) |
 | 2 | 35 | 32 | 33 |
-| 3 | 4 | 15 | 2 |
+| 3 | 36 (VP) | 39 (VN) | 34 |
 | 4 | 25 | 26 | 27 |
 
-Pins are set in the table at the top of `accel_logger.ino`. Only analog pins work, and the sketch will not compile if a pin is invalid or used twice. GPIO 2 and 15 are boot pins: if an upload fails, unplug those wires during upload.
+Pins are set in the table at the top of `accel_logger.ino`. Only analog pins work, and the sketch will not compile if a pin is invalid or used twice. Mic pins are set in `PINS[]` at the top of `mic_logger.ino`.
 
 ## Sketches
 
@@ -39,21 +43,33 @@ Pins are set in the table at the top of `accel_logger.ino`. Only analog pins wor
 ## Python viewer
 
 ```
-pip install pyserial numpy matplotlib
-python python/drone_viewer.py
+uv run --with pyserial --with numpy --with matplotlib python python/drone_viewer.py
 ```
 
-Plug in both boards and close the Arduino Serial Monitor first. The script finds both boards on its own.
+(or `pip install pyserial numpy matplotlib` and `python python/drone_viewer.py`)
+
+Plug in both boards and close the Arduino Serial Monitor first. The script uses COM9 and COM10 when both are present, otherwise it scans every USB port and finds the boards on its own. Pass `--ports COMx COMy` to pick them by hand.
 
 - Live view: 4 mic rows plus 4 vibration rows (X, Y, Z combined into one vibration size per accelerometer)
 - Auto Y scaling, shared across each sensor group so rows stay comparable
 - **Label**: type the test name and press Enter before each recording
 - **Record / Stop recording**: saves the full run to `recordings/<session>/rec_<time>_<label>/`
-  - `mic.csv`, `accel.csv`: raw ADC values for every channel and axis, plus `time_s` and `accelN_vib` columns
+  - `mic.csv`, `accel.csv`: raw ADC values for every channel and axis (`micN_armN`, `accelN_x/y/z`), plus `time_s` and `accelN_vib` columns
   - optional WAV (one per mic) and NPZ
   - `meta.json`: start time, label, sample counts, gap counts
 - **Save image** / **Export window**: PNG or CSV of what is on screen
 
 Mic and accelerometer files share the same `time_s` clock, so they line up.
+
+## Quick sensor tests
+
+Simple live plots for checking wiring on one board, no recording:
+
+```
+uv run --with pyserial --with numpy --with matplotlib python python/accel_test.py   # 4 plots, X/Y/Z per accelerometer
+uv run --with pyserial --with numpy --with matplotlib python python/mic_test.py     # 4 plots, one per mic, with peak-to-peak level
+```
+
+Both find their board on their own, or take `--port COM10` / `--port COM9`. Tilt an arm (accelerometer) or clap near it (mic) and check that the matching plot moves. Tapping shakes the whole frame, so several plots move; tilting one sensor is the cleaner test.
 
 `python/legacy/mic_viewer.py` is the earlier mic-only viewer.

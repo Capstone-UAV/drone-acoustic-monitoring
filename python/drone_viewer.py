@@ -4,7 +4,7 @@ Live viewer and recorder for both ESP32s:
   Board 2: accel_logger.ino (4x ADXL335, 2000 Hz)
 
 Install:  pip install pyserial numpy matplotlib
-Run:      python drone_viewer.py                      (finds both boards on its own)
+Run:      python drone_viewer.py                      (tries COM9 + COM10, else finds the boards)
           python drone_viewer.py --ports COM3 COM6    (any order, boards identify themselves)
           python drone_viewer.py --label prop_good_50pct
 
@@ -30,6 +30,8 @@ Nothing is saved automatically. Files go into ./recordings/<date_time>/,
 created on the first save. Every file uses the same session clock (time_s),
 so mic and accelerometer data line up.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -38,6 +40,7 @@ import struct
 import threading
 import time
 import wave
+from collections import deque
 from datetime import datetime
 
 import numpy as np
@@ -50,7 +53,7 @@ from matplotlib.widgets import Button, CheckButtons, TextBox
 MAGIC = b"\xA5\x5A"
 HDR = struct.Struct("<2sBBHII")  # magic, boardId, numCh, samplesPerBlock, seq, tStartUs
 
-MIC_CH = ["mic1_under_angled", "mic2_under_up", "mic3_side_inward", "mic4_above_down"]
+MIC_CH = [f"mic{m}_arm{m}" for m in range(1, 5)]
 ACC_CH = [f"accel{a}_{ax}" for a in range(1, 5) for ax in "xyz"]
 
 # Rates must match SAMPLE_RATE_HZ in each .ino
@@ -70,6 +73,8 @@ IMAGE_MAX_PTS = 20000    # points drawn per line in saved images
 MIN_SPAN = {"mic": 40.0, "accel": 20.0}  # smallest auto Y span, so pure noise isn't blown up
 AUTO_PAD = 0.10          # 10% headroom above/below the data when auto scaling
 T0 = time.perf_counter() # session clock start
+DEFAULT_PORTS = ["COM9", "COM10"]  # mic board, accel board on the rig laptop
+RX_BUFFER = 1 << 20      # Windows' default serial buffer is a few KB, so a slow frame dropped mic bytes
 
 
 class Reader(threading.Thread):
@@ -79,8 +84,10 @@ class Reader(threading.Thread):
         super().__init__(daemon=True)
         self.port = port
         self.ser = serial.Serial(port, baud, timeout=0.1)
+        if hasattr(self.ser, "set_buffer_size"):
+            self.ser.set_buffer_size(rx_size=RX_BUFFER)
         self.lock = threading.Lock()
-        self.chunks = []
+        self.chunks = deque()
         self.kept = 0
         self.n_samples = 0
         self.first_spb = 0
@@ -104,7 +111,7 @@ class Reader(threading.Thread):
         buf = bytearray()
         try:
             while not self.stop_flag:
-                buf += self.ser.read(4096)
+                buf += self.ser.read(max(4096, self.ser.in_waiting))
                 while True:
                     i = buf.find(MAGIC)
                     if i < 0:
@@ -160,7 +167,7 @@ class Reader(threading.Thread):
             self.n_samples += spb
             self.kept += spb
             while self.kept - len(self.chunks[0]) >= MAX_WINDOW_S * self.rate:
-                self.kept -= len(self.chunks.pop(0))
+                self.kept -= len(self.chunks.popleft())
             if self.rec is not None:
                 self.rec.append(data)
 
@@ -651,7 +658,13 @@ def main():
     ap.add_argument("--out", default="recordings")
     args = ap.parse_args()
 
-    ports = args.ports or [p.device for p in list_ports.comports() if p.vid is not None]
+    found = [p.device for p in list_ports.comports() if p.vid is not None]
+    if args.ports:
+        ports = args.ports
+    elif all(p in found for p in DEFAULT_PORTS):
+        ports = DEFAULT_PORTS
+    else:
+        ports = found
     if not ports:
         raise SystemExit("No USB serial ports found. Are the ESP32s plugged in?")
     print("Checking ports:", ", ".join(ports))

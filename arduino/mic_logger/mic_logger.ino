@@ -1,10 +1,11 @@
 // ESP32 #1: 4x MAX4466 mic logger, streams binary blocks over USB serial
 // Board: "ESP32 Dev Module"
 //
-// Mic 1 (under prop, angled at motor) -> GPIO36 (VP)
-// Mic 2 (under prop, facing up)       -> GPIO39 (VN)
-// Mic 3 (side, facing inward)         -> GPIO34
-// Mic 4 (above prop, facing down)     -> GPIO35
+// One mic per arm, same spot on each arm:
+// Mic 1 (arm 1) -> GPIO36 (VP)
+// Mic 2 (arm 2) -> GPIO39 (VN)
+// Mic 3 (arm 3) -> GPIO34
+// Mic 4 (arm 4) -> GPIO35
 //
 // Packet format (little-endian), one packet per block:
 //   uint8  magic[2]       0xA5 0x5A

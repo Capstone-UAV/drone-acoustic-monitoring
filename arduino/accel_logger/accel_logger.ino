@@ -14,9 +14,9 @@
 // upload, then plug them back in.
 //
 //                            X    Y    Z
-constexpr uint8_t ACCEL1[] = {36,  39,  34};
+constexpr uint8_t ACCEL1[] = {14,  13,   4};
 constexpr uint8_t ACCEL2[] = {35,  32,  33};
-constexpr uint8_t ACCEL3[] = { 4,  15,   2};
+constexpr uint8_t ACCEL3[] = {36,  39,  34};
 constexpr uint8_t ACCEL4[] = {25,  26,  27};
 // ============================================================================
 
