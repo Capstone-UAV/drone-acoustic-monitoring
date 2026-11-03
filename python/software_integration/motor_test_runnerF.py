@@ -5,7 +5,7 @@ from pymavlink import mavutil
 
 
 
-BAUD = 115200
+BAUD = 2000000
 
 ALL_MOTORS = [1, 2, 3, 4]
 
