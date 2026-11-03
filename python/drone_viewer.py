@@ -1,10 +1,10 @@
 """
 Live viewer and recorder for both ESP32s:
-  Board 1: mic_logger.ino   (4x MAX4466, 8000 Hz)
+  Board 1: mic_logger.ino   (4x MAX4466, 5000 Hz)
   Board 2: accel_logger.ino (4x ADXL335, 2000 Hz)
 
 Install:  pip install pyserial numpy matplotlib
-Run:      python drone_viewer.py                      (finds both boards on its own)
+Run:      python drone_viewer.py                      (tries COM9 + COM10, else finds the boards)
           python drone_viewer.py --ports COM3 COM6    (any order, boards identify themselves)
           python drone_viewer.py --label prop_good_50pct
 
@@ -30,14 +30,16 @@ Nothing is saved automatically. Files go into ./recordings/<date_time>/,
 created on the first save. Every file uses the same session clock (time_s),
 so mic and accelerometer data line up.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
-import struct
 import threading
 import time
 import wave
+from collections import deque
 from datetime import datetime
 
 import numpy as np
@@ -47,15 +49,14 @@ import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from matplotlib.widgets import Button, CheckButtons, TextBox
 
-MAGIC = b"\xA5\x5A"
-HDR = struct.Struct("<2sBBHII")  # magic, boardId, numCh, samplesPerBlock, seq, tStartUs
+from packets import OLD_FIRMWARE_MSG, Parser
 
-MIC_CH = ["mic1_under_angled", "mic2_under_up", "mic3_side_inward", "mic4_above_down"]
+MIC_CH = [f"mic{m}_arm{m}" for m in range(1, 5)]
 ACC_CH = [f"accel{a}_{ax}" for a in range(1, 5) for ax in "xyz"]
 
 # Rates must match SAMPLE_RATE_HZ in each .ino
 BOARDS = {
-    1: {"name": "mic", "rate": 8000, "channels": MIC_CH},
+    1: {"name": "mic", "rate": 5000, "channels": MIC_CH},
     2: {"name": "accel", "rate": 2000, "channels": ACC_CH},
 }
 
@@ -70,6 +71,8 @@ IMAGE_MAX_PTS = 20000    # points drawn per line in saved images
 MIN_SPAN = {"mic": 40.0, "accel": 20.0}  # smallest auto Y span, so pure noise isn't blown up
 AUTO_PAD = 0.10          # 10% headroom above/below the data when auto scaling
 T0 = time.perf_counter() # session clock start
+DEFAULT_PORTS = ["COM9", "COM10"]  # mic board, accel board on the rig laptop
+RX_BUFFER = 1 << 20      # Windows' default serial buffer is a few KB, so a slow frame dropped mic bytes
 
 
 class Reader(threading.Thread):
@@ -79,8 +82,10 @@ class Reader(threading.Thread):
         super().__init__(daemon=True)
         self.port = port
         self.ser = serial.Serial(port, baud, timeout=0.1)
+        if hasattr(self.ser, "set_buffer_size"):
+            self.ser.set_buffer_size(rx_size=RX_BUFFER)
         self.lock = threading.Lock()
-        self.chunks = []
+        self.chunks = deque()
         self.kept = 0
         self.n_samples = 0
         self.first_spb = 0
@@ -92,38 +97,26 @@ class Reader(threading.Thread):
         self.last_seq = None
         self.last_t = None
         self.elapsed_us = 0
-        self.seq_gaps = 0      # packets lost or corrupted on the USB link
+        self.parser = Parser()
+        self.seq_gaps = 0      # packets missing from the sequence (lost or rejected)
         self.time_gaps = 0     # ESP32 fell behind and skipped time
         self.error = None
         self.rec = None
         self.rec_start = 0
-        self.rec_gaps0 = (0, 0)
+        self.rec_gaps0 = (0, 0, 0)
         self.stop_flag = False
 
+    @property
+    def corrupt(self):
+        return self.parser.corrupt
+
     def run(self):
-        buf = bytearray()
         try:
             while not self.stop_flag:
-                buf += self.ser.read(4096)
-                while True:
-                    i = buf.find(MAGIC)
-                    if i < 0:
-                        del buf[:-1]
-                        break
-                    if i > 0:
-                        del buf[:i]
-                    if len(buf) < HDR.size:
-                        break
-                    _, board, nch, spb, seq, t = HDR.unpack_from(buf)
-                    if not (1 <= nch <= 16 and 1 <= spb <= 1024):
-                        del buf[:2]  # false match (boot text etc.), skip it
-                        continue
-                    size = HDR.size + spb * nch * 2
-                    if len(buf) < size:
-                        break
-                    data = np.frombuffer(bytes(buf[HDR.size:size]), dtype="<u2").reshape(spb, nch)
-                    del buf[:size]
-                    self._add(board, nch, spb, seq, t, data)
+                for pk in self.parser.feed(self.ser.read(max(4096, self.ser.in_waiting))):
+                    self._add(pk.board, pk.nch, pk.spb, pk.seq, pk.t_us, pk.data)
+                if self.parser.old_firmware and self.board_id is None:
+                    self.error = f"{self.port}: {OLD_FIRMWARE_MSG}"
         except serial.SerialException as e:
             self.error = f"{self.port} disconnected: {e}"
         finally:
@@ -160,7 +153,7 @@ class Reader(threading.Thread):
             self.n_samples += spb
             self.kept += spb
             while self.kept - len(self.chunks[0]) >= MAX_WINDOW_S * self.rate:
-                self.kept -= len(self.chunks.pop(0))
+                self.kept -= len(self.chunks.popleft())
             if self.rec is not None:
                 self.rec.append(data)
 
@@ -189,7 +182,7 @@ class Reader(threading.Thread):
         with self.lock:
             self.rec = []
             self.rec_start = self.n_samples
-            self.rec_gaps0 = (self.seq_gaps, self.time_gaps)
+            self.rec_gaps0 = (self.seq_gaps, self.time_gaps, self.corrupt)
 
     def stop_rec(self):
         with self.lock:
@@ -201,6 +194,7 @@ class Reader(threading.Thread):
                 "data": data,
                 "seq_gaps": self.seq_gaps - self.rec_gaps0[0],
                 "time_gaps": self.time_gaps - self.rec_gaps0[1],
+                "corrupt_blocks": self.corrupt - self.rec_gaps0[2],
             }
 
 
@@ -380,9 +374,11 @@ class Viewer:
         self.btn_win = Button(f.add_axes([0.13, 0.012, 0.11, 0.035]), "Export window")
         self.btn_rec = Button(f.add_axes([0.25, 0.012, 0.12, 0.035]), "Record")
         self.chk = CheckButtons(f.add_axes([0.85, 0.005, 0.12, 0.10]),
-                                ["CSV", "WAV", "NPZ"], [True, False, False])
+                                ["CSV", "WAV", "NPZ"], [True, False, False],
+                                useblit=False)  # draw ticks into the full redraw, or the live plot hides them
         self.chk_auto = CheckButtons(f.add_axes([0.70, 0.005, 0.13, 0.055]),
-                                     ["Auto mic Y", "Auto accel Y"], [True, True])
+                                     ["Auto mic Y", "Auto accel Y"], [True, True],
+                                     useblit=False)
         self.chk_auto.on_clicked(self.toggle_auto)
 
         self.tb_win.on_submit(self.set_window)
@@ -573,6 +569,7 @@ class Viewer:
                     "channels": cfg["channels"], "samples": int(len(x)),
                     "duration_s": round(len(x) / r.rate, 3), "start_time_s": round(t0, 6),
                     "seq_gaps": res["seq_gaps"], "time_gaps": res["time_gaps"],
+                    "corrupt_blocks": res["corrupt_blocks"],
                 }
             if npz:
                 np.savez(os.path.join(folder, "data.npz"), **npz)
@@ -623,7 +620,9 @@ class Viewer:
                 continue
             mr = r.measured_rate()
             rate = f"{mr:.0f} Hz" if mr else "..."
-            parts.append(f"{cfg['name']} {r.port} {rate}, gaps {r.seq_gaps}/{r.time_gaps}")
+            if mr and abs(mr - r.rate) > 0.02 * r.rate:
+                rate += f" (SLOW, expected {r.rate})"
+            parts.append(f"{cfg['name']} {r.port} {rate}, gaps {r.seq_gaps}/{r.time_gaps}, bad {r.corrupt}")
         head = f"REC {time.perf_counter() - self.rec_t0:.1f} s  |  " if self.recording else "LIVE  |  "
         if t_end is not None:
             head += f"t = {t_end:.1f} s  |  "
@@ -651,7 +650,13 @@ def main():
     ap.add_argument("--out", default="recordings")
     args = ap.parse_args()
 
-    ports = args.ports or [p.device for p in list_ports.comports() if p.vid is not None]
+    found = [p.device for p in list_ports.comports() if p.vid is not None]
+    if args.ports:
+        ports = args.ports
+    elif all(p in found for p in DEFAULT_PORTS):
+        ports = DEFAULT_PORTS
+    else:
+        ports = found
     if not ports:
         raise SystemExit("No USB serial ports found. Are the ESP32s plugged in?")
     print("Checking ports:", ", ".join(ports))
