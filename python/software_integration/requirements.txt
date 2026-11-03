@@ -1,2 +1,5 @@
 pymavlink
 pyserial
+openpyxl
+numpy
+matplotlib
