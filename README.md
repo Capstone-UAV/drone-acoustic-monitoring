@@ -9,7 +9,9 @@ Data collection code for the acoustic UAV health monitoring test rig (UC Applied
 | ESP32 #1 | `arduino/mic_logger` | 4x MAX4466 microphones | 5000 Hz per mic |
 | ESP32 #2 | `arduino/accel_logger` | 4x ADXL335 accelerometers (X, Y, Z) | 2000 Hz per axis |
 
-Each of the 4 arms carries one mic and one accelerometer, mounted in the same spot on every arm. Mic N and accelerometer N are on arm N.
+Each of the 4 arms carries one mic and one accelerometer, mounted in the same spot on every arm. Mic N and accelerometer N are on arm N, which is driven by PX4 motor N (verified on the rig). Motors 1/2 and 3/4 are the diagonal pairs (standard PX4 quad-X), so going around the frame the arms are 1-3-2-4.
+
+Mics sit above their props, facing down, about 40 mm higher than the original 1-inch mount (closer than that, even minimum gain clips at full throttle). The gains are tuned so no mic clips over its own motor at the top test speed (~7900 RPM). Mic 4's gain trimpot is broken (spins freely); leave it alone.
 
 Board type in Arduino IDE: **ESP32 Dev Module**. All sensors: VCC to 3V3, GND to GND.
 
@@ -95,3 +97,9 @@ uv run --with pyserial --with numpy --with matplotlib python python/mic_test.py 
 Both find their board on their own, or take `--port COM10` / `--port COM9`. Tilt an arm (accelerometer) or clap near it (mic) and check that the matching plot moves. Tapping shakes the whole frame, so several plots move; tilting one sensor is the cleaner test.
 
 `python/legacy/mic_viewer.py` is the earlier mic-only viewer. It only understands the old packet format without CRC, so it does not work with the current sketches.
+
+## Automated data collection (test plan)
+
+`python/software_integration/plan_runner.py` runs the whole recording plan in `python/software_integration/test_plan_updated.xlsx`: it spins each motor through the CubePilot and records both ESP32 boards, one file per plan row. See [python/software_integration/README.md](python/software_integration/README.md) for the full instructions.
+
+Recordings land in `recordings/`, which is git-ignored: a 3-minute run is about 65 MB of CSV, about 3 GB for the full plan, so keep them on a shared drive instead.

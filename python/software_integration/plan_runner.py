@@ -1,6 +1,6 @@
 """
 Plan-driven automated data collection: reads the test plan straight from
-test_plan.xlsx (sheet 04_Data_Recording) and drives both the motor and the
+test_plan_updated.xlsx (sheet 04_Data_Recording) and drives both the motor and the
 ESP32 sensor capture for every run in it.
 
 Merges:
@@ -47,26 +47,34 @@ import drone_viewer as dv  # noqa: E402  (Reader, open_boards, BOARDS, save help
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_PLAN = os.path.join(HERE, "test_plan.xlsx")
+DEFAULT_PLAN = os.path.join(HERE, "test_plan_updated.xlsx")
 DEFAULT_SHEET = "04_Data_Recording"
 
 ESP_BAUD = 921600
 CUBEPILOT_BAUD = 115200
+CUBEPILOT_VID = 0x2DAE
+# Fixed to the repo root, not the current directory, so progress.json is
+# found again no matter where the script is started from.
+DEFAULT_OUT = os.path.join(os.path.dirname(os.path.dirname(HERE)), "recordings")
 
 # ---------------------------------------------------------------------------
 # EDIT THESE to match your frame wiring and finalized throttle values.
 # Per the plan: C1/C2/C3 are steady holds; C4 (sweep) is dropped from main
 # recording pending TP1A review, so it is not handled here.
 # ---------------------------------------------------------------------------
-LOCATION_TO_MOTOR = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
+# Locations are numbered around the frame; PX4 quad-X motors 1/2 and 3/4 are
+# the diagonal pairs (verified on the rig), matching the plan's L1/L3 and
+# L2/L4 diagonals. Sensor N sits on motor N's arm, so L2 uses mic3/accel3.
+LOCATION_TO_MOTOR = {"L1": 1, "L2": 3, "L3": 2, "L4": 4}
 
 # (throttle percent, hold duration seconds). Plan says ~3-5 min continuous
-# per condition (split into 10s clips afterward) -- duration defaulted to
-# 4 min; adjust per condition if you want something else.
+# per condition (split into 10s clips afterward). 3 min matches the plan's
+# battery budget: 4 locations x C1-C3 x 3 min ~= 36 min of a ~40 min battery,
+# i.e. one setup per battery (4 min would need 48 min).
 THROTTLE_CONDITIONS = {
-    "C1": (25, 240),
-    "C2": (35, 240),
-    "C3": (55, 240),
+    "C1": (25, 180),
+    "C2": (35, 180),
+    "C3": (55, 180),
 }
 
 
@@ -158,7 +166,7 @@ class CubePilot:
         print("\nSearching for CubePilot...")
         for port in serial.tools.list_ports.comports():
             print(f"Found: {port.device} - {port.description}")
-            if port.vid == 0x2DAE:  # CubePilot USB vendor ID
+            if port.vid == CUBEPILOT_VID:
                 print(f"\nCubePilot detected on {port.device}")
                 return port.device
         print("\nCubePilot was NOT detected.")
@@ -180,7 +188,15 @@ class CubePilot:
         self.vehicle = mavutil.mavlink_connection(port, baud=CUBEPILOT_BAUD)
 
         print("Waiting for heartbeat...")
-        if self.vehicle.wait_heartbeat(timeout=10) is None:
+        # PX4 keeps its USB MAVLink link quiet until it hears from a ground
+        # station, so announce ourselves as a GCS while waiting.
+        heartbeat = None
+        deadline = time.monotonic() + 10
+        while heartbeat is None and time.monotonic() < deadline:
+            self.vehicle.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS,
+                                            mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+            heartbeat = self.vehicle.wait_heartbeat(timeout=1)
+        if heartbeat is None:
             self.vehicle.close()
             raise SystemExit("No heartbeat received from CubePilot.")
         print("Connected to PX4.\n")
@@ -278,6 +294,7 @@ def stop_and_save(readers, folder, label, formats, extra_meta=None):
             "channels": cfg["channels"], "samples": int(len(x)),
             "duration_s": round(len(x) / r.rate, 3), "start_time_s": round(t0, 6),
             "seq_gaps": res["seq_gaps"], "time_gaps": res["time_gaps"],
+            "corrupt_blocks": res["corrupt_blocks"],
         }
     if npz:
         np.savez(os.path.join(folder, "data.npz"), **npz)
@@ -295,7 +312,7 @@ def main():
     ap.add_argument("--sheet", default=DEFAULT_SHEET, help="sheet name to read runs from")
     ap.add_argument("--esp-ports", nargs="*", help="ESP32 serial ports, e.g. COM3 COM6 (default: auto-detect)")
     ap.add_argument("--esp-baud", type=int, default=ESP_BAUD)
-    ap.add_argument("--out", default="recordings", help="output directory")
+    ap.add_argument("--out", default=DEFAULT_OUT, help="output directory (default: <repo>/recordings)")
     ap.add_argument("--pause", type=float, default=5.0, help="seconds between conditions within a mount")
     ap.add_argument("--formats", nargs="*", default=["CSV"], choices=["CSV", "WAV", "NPZ"],
                      help="which formats to save per run (default: CSV)")
@@ -320,7 +337,10 @@ def main():
     print(f"Plan loaded: {len(mounts)} mounts, {total} runs total, {done} already done.")
 
     # ---- ESP32 boards (mic + accel) ----
-    esp_ports = args.esp_ports or [p.device for p in serial.tools.list_ports.comports() if p.vid is not None]
+    # Skip the CubePilot: probing it as an ESP32 holds its port open right
+    # when cube.connect() needs it.
+    esp_ports = args.esp_ports or [p.device for p in serial.tools.list_ports.comports()
+                                   if p.vid is not None and p.vid != CUBEPILOT_VID]
     if not esp_ports:
         raise SystemExit("No USB serial ports found. Are the ESP32s plugged in?")
     print("Checking ports:", ", ".join(esp_ports))

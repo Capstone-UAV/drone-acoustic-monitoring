@@ -8,3 +8,6 @@ __pycache__/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Recordings: ~65 MB of CSV per 3-min run, keep them on a drive, not in git
+recordings/

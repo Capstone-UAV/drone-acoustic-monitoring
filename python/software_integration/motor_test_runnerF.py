@@ -70,7 +70,20 @@ def connect():
 
     print("Waiting for heartbeat...")
 
-    heartbeat = vehicle.wait_heartbeat(timeout=10)
+    # PX4 keeps its USB MAVLink link quiet until it hears from a ground
+    # station, so announce ourselves as a GCS while waiting.
+    heartbeat = None
+    deadline = time.monotonic() + 10
+
+    while heartbeat is None and time.monotonic() < deadline:
+
+        vehicle.mav.heartbeat_send(
+            mavutil.mavlink.MAV_TYPE_GCS,
+            mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+            0, 0, 0
+        )
+
+        heartbeat = vehicle.wait_heartbeat(timeout=1)
 
     if heartbeat is None:
         print("No heartbeat received from CubePilot.")
@@ -437,7 +450,10 @@ elif mode == "3":
     selected_motors = [1, 2, 3, 4]
     print("\nSEQUENTIAL MOTOR TEST: 1 -> 2 -> 3 -> 4")
     print("Each motor runs ALONE and stops before the next starts.")
-    print("C1 = 20% for 240 s; C2 = 35% for 240 s; C3 = 55% for 240 s")
+    print("; ".join(
+        f"{key} = {CONDITIONS[key][1]}% for {CONDITIONS[key][2]} s"
+        for key in ("C1", "C2", "C3")
+    ))
     print("Note: percentages are motor commands, NOT measured RPM.\n")
 
     same_or_each = input(
