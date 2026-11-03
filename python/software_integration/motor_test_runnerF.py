@@ -5,13 +5,13 @@ from pymavlink import mavutil
 
 
 
-BAUD = 2000000
+BAUD = 115200
 
 ALL_MOTORS = [1, 2, 3, 4]
 
 
 CONDITIONS = {
-    "C1": ("hold", 25, 15),
+    "C1": ("hold", 10, 2),
     "C2": ("hold", 35, 240),
     "C3": ("hold", 55, 5),
     "C4": ("ramp", 25, 55, 15),
@@ -55,6 +55,13 @@ def connect():
         raise SystemExit
 
     print("\nConnecting to CubePilot...")
+
+    # Windows treats COM1-COM9 as reserved legacy device names, which makes
+    # os.path.isfile() return True for them and causes pymavlink to
+    # misidentify the port as a log file instead of a serial connection.
+    # The \\.\COMx form avoids that misdetection.
+    if port.upper().startswith("COM"):
+        port = "\\\\.\\" + port
 
     vehicle = mavutil.mavlink_connection(
         port,
