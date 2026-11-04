@@ -32,14 +32,20 @@ Run:      python plan_runner.py
 import argparse
 import json
 import os
+import shutil
 import sys
+import threading
 import time
 from datetime import datetime
 
 import numpy as np
 import openpyxl
 import serial.tools.list_ports
-from pymavlink import mavutil
+
+# Must be set before importing mavutil. MAVLink 1 drops the BATTERY_STATUS
+# charge_state and fault_bitmask fields that the battery checks read.
+os.environ["MAVLINK20"] = "1"
+from pymavlink import mavutil  # noqa: E402
 
 # drone_viewer.py lives one directory up, in python/
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -62,10 +68,9 @@ DEFAULT_OUT = os.path.join(os.path.dirname(os.path.dirname(HERE)), "recordings")
 # Per the plan: C1/C2/C3 are steady holds; C4 (sweep) is dropped from main
 # recording pending TP1A review, so it is not handled here.
 # ---------------------------------------------------------------------------
-# Locations are numbered around the frame; PX4 quad-X motors 1/2 and 3/4 are
-# the diagonal pairs (verified on the rig), matching the plan's L1/L3 and
-# L2/L4 diagonals. Sensor N sits on motor N's arm, so L2 uses mic3/accel3.
-LOCATION_TO_MOTOR = {"L1": 1, "L2": 3, "L3": 2, "L4": 4}
+# Location N = arm N = PX4 motor N = sensors mic N / accel N. Motors 1/2 and
+# 3/4 are the diagonal pairs (verified on the rig).
+LOCATION_TO_MOTOR = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 
 # (throttle percent, hold duration seconds). Plan says ~3-5 min continuous
 # per condition (split into 10s clips afterward). 3 min matches the plan's
@@ -76,6 +81,40 @@ THROTTLE_CONDITIONS = {
     "C2": (35, 180),
     "C3": (55, 180),
 }
+
+
+# Hooks replaced by plan_runner_gui.py; the defaults are the terminal behaviour.
+STOP = threading.Event()
+swap_battery = None  # called with the reason; True once a new battery is in
+REDO_IDS = set()  # finished File IDs to record again, replacing the old folder
+
+
+class LowBattery(Exception):
+    pass
+
+
+def ask(text):
+    return input(text)
+
+
+def notify(kind, **data):
+    pass
+
+
+def wait(seconds):
+    """Sleep that the GUI's Stop button can interrupt."""
+    if STOP.wait(seconds):
+        raise KeyboardInterrupt
+
+
+MIN_BATTERY_PCT = 50
+# Plan's estimate (a full battery lasts ~40 min). Replaced by the measured
+# rate once MIN_DRAIN_SAMPLES runs have battery readings in progress.json.
+PLAN_DRAIN_PCT_PER_MIN = 100 / 40
+MIN_DRAIN_SAMPLES = 3
+MIN_CONDITION_SAMPLES = 2
+LOW_POLLS_TO_STOP = 2  # consecutive low readings during a run, about 4 s
+BATTERY_STATE_LOW = 2  # MAV_BATTERY_CHARGE_STATE: 1 = OK, 2+ = low/critical/failed
 
 
 # =========================================================
@@ -148,6 +187,39 @@ def load_progress(path):
     return {}
 
 
+def drain_pct_per_min(progress, condition_of=None, condition=None):
+    """Measured battery drain from finished runs, or the plan's estimate.
+    C3 sags far more than C1, so a condition's own runs are used when there
+    are enough of them."""
+    samples = {k: p for k, p in progress.items() if "battery_end_pct" in p}
+    same = [p for k, p in samples.items() if condition_of and condition_of.get(k) == condition]
+    if len(same) >= MIN_CONDITION_SAMPLES:
+        chosen, label = same, f"measured over {len(same)} {condition} runs"
+    elif len(samples) >= MIN_DRAIN_SAMPLES:
+        chosen, label = list(samples.values()), f"measured over {len(samples)} runs"
+    else:
+        return PLAN_DRAIN_PCT_PER_MIN, "plan estimate"
+    used = sum(p["battery_start_pct"] - p["battery_end_pct"] for p in chosen)
+    minutes = sum(p["run_minutes"] for p in chosen)
+    return max(used / minutes, 0.0), label
+
+
+def battery_problem(battery, minutes_needed, drain):
+    """Reason not to start, or None. Checks the battery's state and whether
+    it would still be at or above MIN_BATTERY_PCT after minutes_needed."""
+    if battery is None or battery["pct"] < 0:
+        return "no battery reading from the CubePilot"
+    if battery["fault"]:
+        return f"battery fault reported (bitmask {battery['fault']})"
+    if battery["state"] >= BATTERY_STATE_LOW:
+        return f"PX4 reports the battery low (charge state {battery['state']})"
+    after = battery["pct"] - minutes_needed * drain
+    if after < MIN_BATTERY_PCT:
+        return (f"battery {battery['pct']}% would reach about {after:.0f}% after {minutes_needed:g} min, "
+                f"below the {MIN_BATTERY_PCT}% limit")
+    return None
+
+
 def save_progress(path, progress):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as fh:
@@ -201,6 +273,33 @@ class CubePilot:
             raise SystemExit("No heartbeat received from CubePilot.")
         print("Connected to PX4.\n")
 
+    def read_battery(self, wait_s=4.0):
+        """Latest battery reading, or None. Unread telemetry piles up during a
+        run, so the backlog is dropped first to get a current value."""
+        self.vehicle.port.reset_input_buffer()
+        self.vehicle.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS,
+                                        mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+        msg = self.vehicle.recv_match(type="BATTERY_STATUS", blocking=True, timeout=wait_s)
+        if msg is None:
+            return None
+        return self._battery_dict(msg)
+
+    def _battery_dict(self, msg):
+        battery = {"pct": msg.battery_remaining, "volts": round(msg.voltages[0] / 1000, 2),
+                   "state": msg.charge_state, "fault": msg.fault_bitmask}
+        notify("battery", **battery)
+        return battery
+
+    def poll_battery(self):
+        """Shows the newest reading during a run without waiting for one."""
+        latest = None
+        while True:
+            msg = self.vehicle.recv_match(type="BATTERY_STATUS", blocking=False)
+            if msg is None:
+                break
+            latest = msg
+        return None if latest is None else self._battery_dict(latest)
+
     def send_motor(self, motor, percent, timeout):
         self.vehicle.mav.command_long_send(
             self.vehicle.target_system,
@@ -232,6 +331,7 @@ class CubePilot:
     def run_hold(self, motor, percent, duration):
         print(f"\nHOLD: motor {motor} @ {percent}% for {duration}s")
         start = time.monotonic()
+        low_polls = 0
         while True:
             elapsed = time.monotonic() - start
             if elapsed >= duration:
@@ -240,7 +340,13 @@ class CubePilot:
             command_timeout = max(min(3.0, remaining), 0.5)
             self.send_motor(motor, percent, command_timeout)
             print(f"{elapsed:.1f}/{duration} sec - {percent}%")
-            time.sleep(min(2.0, remaining))
+            battery = self.poll_battery()
+            if battery is not None:
+                low_polls = low_polls + 1 if 0 <= battery["pct"] <= MIN_BATTERY_PCT else 0
+            if low_polls >= LOW_POLLS_TO_STOP:
+                self.stop_motor(motor)
+                raise LowBattery(f"battery reached {battery['pct']}% during the run")
+            wait(min(2.0, remaining))
         self.stop_motor(motor)
         print("Condition complete.")
 
@@ -264,8 +370,7 @@ def start_recording(readers):
         r.start_rec()
 
 
-def stop_and_save(readers, folder, label, formats, extra_meta=None):
-    results = {bid: r.stop_rec() for bid, r in readers.items()}
+def stop_and_save(readers, results, folder, label, formats, extra_meta=None):
     os.makedirs(folder, exist_ok=True)
     meta = {"label": label, "saved": datetime.now().isoformat(timespec="seconds"),
             "formats": formats, "boards": {}}
@@ -307,6 +412,7 @@ def stop_and_save(readers, folder, label, formats, extra_meta=None):
 # MAIN
 # =========================================================
 def main():
+    global MIN_BATTERY_PCT
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--plan", default=DEFAULT_PLAN, help="path to the test plan .xlsx")
     ap.add_argument("--sheet", default=DEFAULT_SHEET, help="sheet name to read runs from")
@@ -319,15 +425,30 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                      help="skip the CubePilot entirely; just exercise ESP32 capture/saving timing")
     ap.add_argument("--redo", action="store_true", help="ignore progress.json and rerun everything")
+    ap.add_argument("--redo-ids", nargs="*", default=[], metavar="ID",
+                     help="finished File IDs to record again; the old folder is replaced once the new run saves")
+    ap.add_argument("--min-battery", type=int, default=MIN_BATTERY_PCT, metavar="PCT",
+                     help=f"battery limit in percent (default {MIN_BATTERY_PCT}); a higher value tests the self-stop")
+    ap.add_argument("--auto-setup", type=int, metavar="N",
+                     help="run only setup N without APPROVE prompts, then stop (hardware must already be installed)")
     args = ap.parse_args()
+    MIN_BATTERY_PCT = args.min_battery
+    REDO_IDS.update(args.redo_ids)
 
     # ---- Load plan + progress ----
     runs = load_plan(args.plan, args.sheet)
+    condition_of = {r["File ID"]: r["Condition"] for r in runs}
     unknown = sorted({r["Condition"] for r in runs} - set(THROTTLE_CONDITIONS))
     if unknown:
         raise SystemExit(f"No throttle/duration configured for condition(s) {unknown}. "
                           f"Edit THROTTLE_CONDITIONS at the top of this file.")
     mounts = group_mounts(runs)
+    if args.auto_setup is not None:
+        # Limited to one setup: the next setup needs a hardware swap first.
+        mounts = [m for m in mounts if m[0][0].startswith(f"Setup {args.auto_setup} ")]
+        if not mounts:
+            raise SystemExit(f"Setup {args.auto_setup} is not in the plan.")
+        runs = [r for _, mount_runs in mounts for r in mount_runs]
 
     progress_path = os.path.join(args.out, "progress.json")
     progress = {} if args.redo else load_progress(progress_path)
@@ -353,6 +474,18 @@ def main():
     if not args.dry_run:
         cube = CubePilot()
         cube.connect()
+        battery = cube.read_battery()
+        drain, drain_source = drain_pct_per_min(progress)
+        print(f"Battery: {battery}. Drain {drain:.2f} %/min ({drain_source}).")
+        if args.auto_setup is not None:
+            pending_min = sum(THROTTLE_CONDITIONS[r["Condition"]][1] for r in runs
+                              if progress.get(r["File ID"], {}).get("status") != "done") / 60
+            problem = battery_problem(battery, pending_min, drain)
+            if problem and swap_battery:
+                print(f"Battery may need a swap during this setup: {problem}.")
+            elif problem:
+                cube.close()
+                raise SystemExit(f"Not starting auto mode: {problem}.")
 
     print()
     print("======================================")
@@ -364,7 +497,9 @@ def main():
     if args.dry_run:
         print("DRY RUN: no motor commands will be sent.")
     print()
-    if input("Type START to begin working through the plan: ").strip().upper() != "START":
+    notify("done_runs", items=[(r["File ID"], r["Physical Run ID"], f"{r['Motor']} + {r['Prop']}")
+                               for r in runs if progress.get(r["File ID"], {}).get("status") == "done"])
+    if ask("Type START to begin working through the plan: ").strip().upper() != "START":
         print("Cancelled.")
         for r in readers.values():
             r.stop_flag = True
@@ -372,12 +507,12 @@ def main():
             cube.close()
         return
 
-    session_dir = os.path.join(args.out, datetime.now().strftime("%Y%m%d_%H%M%S"))
+    battery_stop = False
 
     try:
         for (setup_name, location), mount_runs in mounts:
             pending = [r for r in mount_runs
-                       if progress.get(r["File ID"], {}).get("status") != "done"]
+                       if progress.get(r["File ID"], {}).get("status") != "done" or r["File ID"] in REDO_IDS]
             if not pending:
                 continue
 
@@ -392,7 +527,12 @@ def main():
                 print(f"  {r['File ID']}  {r['Condition']} ({percent}% / {duration}s)  "
                       f"[{r['Physical Run ID']}]")
 
-            choice = input("Mount ready - type APPROVE to run, S to skip, Q to quit: ").strip().upper()
+            if args.auto_setup is not None:
+                print(f"Auto mode: starting in {args.pause:g}s. Ctrl+C stops all motors.")
+                wait(args.pause)
+                choice = "APPROVE"
+            else:
+                choice = ask("Mount ready - type APPROVE to run, S to skip, Q to quit: ").strip().upper()
             if choice == "Q":
                 break
             if choice != "APPROVE":
@@ -405,30 +545,90 @@ def main():
                 print(f"\n--- {r['File ID']} ({r['Condition']}): motor {motor_channel} "
                       f"@ {percent}% for {duration}s ---")
 
-                start_recording(readers)
-                if args.dry_run:
-                    time.sleep(duration)
-                else:
-                    cube.run_hold(motor_channel, percent, duration)
+                while True:
+                    battery = None
+                    if cube:
+                        battery = cube.read_battery()
+                        drain, drain_source = drain_pct_per_min(progress, condition_of, r["Condition"])
+                        print(f"Battery: {battery}. Drain {drain:.2f} %/min ({drain_source}).")
+                        problem = battery_problem(battery, duration / 60, drain)
+                        while problem and swap_battery and swap_battery(problem):
+                            battery = cube.read_battery()
+                            print(f"Battery after swap: {battery}.")
+                            problem = battery_problem(battery, duration / 60, drain)
+                        if problem:
+                            print(f"\nSTOPPING BEFORE {r['File ID']}: {problem}.")
+                            print("Swap the battery and run the same command to resume.")
+                            battery_stop = True
+                            break
 
-                folder = os.path.join(session_dir, f"{r['File ID']}_{dv.safe_name(r['Physical Run ID'])}")
+                    notify("run", file_id=r["File ID"], run_id=r["Physical Run ID"], motor=motor_channel,
+                           percent=percent, duration=duration, hardware=f"{r['Motor']} + {r['Prop']}",
+                           done=sum(1 for x in runs if progress.get(x["File ID"], {}).get("status") == "done"),
+                           total=total)
+                    start_recording(readers)
+                    try:
+                        if args.dry_run:
+                            wait(duration)
+                        else:
+                            cube.run_hold(motor_channel, percent, duration)
+                        break
+                    except LowBattery as exc:
+                        for reader in readers.values():
+                            reader.stop_rec()
+                        print(f"\nSTOPPED {r['File ID']}, not saved: {exc}.")
+                        if swap_battery and swap_battery(str(exc)):
+                            continue
+                        print("Swap the battery and run the same command to resume.")
+                        battery_stop = True
+                        break
+                if battery_stop:
+                    break
+
+                # Stop recording first: the battery read below takes a few seconds with the motor off.
+                results = {bid: reader.stop_rec() for bid, reader in readers.items()}
+                folder = os.path.join(args.out, "_".join(setup_name.split()[:2]),
+                                      f"{r['File ID']}_{dv.safe_name(r['Physical Run ID'])}")
+                # A redo lands on the same path: keep the old run until the new one has saved.
+                save_to = folder + "_new" if os.path.isdir(folder) else folder
                 extra_meta = {k: v for k, v in r.items()}
                 extra_meta["motor_channel"] = motor_channel
                 extra_meta["throttle_percent"] = percent
                 extra_meta["duration_s"] = duration
                 extra_meta["dry_run"] = args.dry_run
-                stop_and_save(readers, folder, r["File ID"], args.formats, extra_meta)
+                battery_end = cube.read_battery() if cube else None
+                extra_meta["battery_start"] = battery
+                extra_meta["battery_end"] = battery_end
+                stop_and_save(readers, results, save_to, r["File ID"], args.formats, extra_meta)
+                if save_to != folder:
+                    shutil.rmtree(folder)
+                    os.rename(save_to, folder)
 
+                old_folder = progress.get(r["File ID"], {}).get("folder")
                 progress[r["File ID"]] = {
                     "status": "done",
                     "folder": folder,
                     "saved_at": datetime.now().isoformat(timespec="seconds"),
                 }
+                if battery and battery_end and battery_end["pct"] >= 0:
+                    progress[r["File ID"]].update(battery_start_pct=battery["pct"],
+                                                  battery_end_pct=battery_end["pct"],
+                                                  run_minutes=duration / 60)
                 save_progress(progress_path, progress)
+                if r["File ID"] in REDO_IDS:
+                    REDO_IDS.discard(r["File ID"])
+                    if old_folder and old_folder != folder and os.path.isdir(old_folder):
+                        shutil.rmtree(old_folder)
+                        print(f"Replaced the old recording: {old_folder}")
 
+                notify("saved", file_id=r["File ID"],
+                       done=sum(1 for x in runs if progress.get(x["File ID"], {}).get("status") == "done"),
+                       total=total)
                 if i < len(pending) - 1:
-                    time.sleep(args.pause)
+                    wait(args.pause)
 
+            if battery_stop:
+                break
             print(f"Mount complete ({setup_name} | {location}). Ready for the next hardware swap.")
 
         print("\nAll pending runs complete (or quit early). Progress saved.")

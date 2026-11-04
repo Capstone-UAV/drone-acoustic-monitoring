@@ -28,12 +28,31 @@ uv run --with openpyxl --with pymavlink --with pyserial --with numpy --with matp
 4. Each condition runs for 3 minutes, with 5 s between conditions. The motor is held at the plan's throttle and both boards record the whole time.
 5. To resume later, run the same command: finished File IDs are skipped. `--redo` ignores progress and starts over.
 
+### Window version
+`plan_runner_gui.py` runs the same plan in a window, with the same options. It shows the log, live battery %, the current run and overall progress, and has START/APPROVE buttons plus a Stop button:
+
+```powershell
+uv run --with openpyxl --with pymavlink --with pyserial --with numpy --with matplotlib python python/software_integration/plan_runner_gui.py --auto-setup 2
+```
+
+The whole window turns red when the battery needs swapping: before a run that's predicted to go below 50%, or during a run if the live reading stays at or below 50% for about 4 s (the motor stops and that run isn't saved). Unplug the battery, plug in a new one, wait for the ESC beeps, and click Approve; it re-reads the battery and carries on, repeating a run that was cut short. In the window, `--auto-setup` starts even if the battery might not last the whole setup, since it can swap partway.
+
+To record finished runs again, click **Redo runs...** at the START prompt and tick them (or pass `--redo-ids HTrain010 HTrain016`). A run's old folder is deleted only after the new one saves. With `--auto-setup N`, only that setup's runs are listed.
+
+To test the self-stop without draining a battery, set a limit just under the current reading, e.g. `--min-battery 95`.
+
 Options:
+- `--auto-setup 2`: runs only that setup without `APPROVE` prompts, then stops. Type `START` once. Install all four mounts first and keep someone watching with the physical cutoff in reach.
 - `--dry-run`: no CubePilot and no motors, only exercises recording and saving.
 - `--esp-ports COM10 COM11`: pick the ESP32 ports instead of auto-detecting them.
 - `--formats CSV NPZ`: also save a compact `data.npz` (~16 MB per run instead of ~65 MB CSV).
 - `--pause 10`: seconds between conditions.
 - `--out D:\uav_data`: save somewhere other than `<repo>/recordings`.
+
+### Battery checks
+With a CubePilot connected, the runner reads the battery before every run. It stops before starting a run if PX4 reports a fault or low battery, there's no reading, or the run would take it below 50% (`MIN_BATTERY_PCT`). It also stops during a run if the live reading stays at or below 50% for about 4 s; that run isn't saved. Swap the battery and run the same command to resume.
+
+In the terminal, `--auto-setup` also refuses to start if the battery can't cover all the setup's remaining runs and stay at or above 50%. The drain rate starts as the plan's estimate (2.5 %/min, a full battery in ~40 min), which is too high for a full setup to pass. After 3 runs with battery readings it switches to the measured rate from `progress.json`, and to the rate for that condition once there are 2 runs of it (C3 sags much more than C1). Battery percentages are PX4's estimate, and each run's `meta.json` stores the start and end readings.
 
 ### Conditions (same for every motor)
 | Condition | Throttle | Duration |
@@ -45,25 +64,24 @@ Options:
 Set in `THROTTLE_CONDITIONS` at the top of `plan_runner.py`. 3 min keeps one setup (4 locations × 3 conditions ≈ 36 min) within one ~40 min battery. Percentages are motor-test commands, not RPM. C3 (55%) is about 7900 RPM on the rig, which is the speed the mic gains were tuned for.
 
 ### Location → motor → sensors
-Locations are numbered around the frame. The plan's diagonal pairs are L1/L3 and L2/L4, and PX4's are motors 1/2 and 3/4, so:
+Location N is arm N: it runs PX4 motor N and uses mic N / accel N. Motors 1/2 and 3/4 are the diagonal pairs. Set in `LOCATION_TO_MOTOR` in `plan_runner.py`.
 
-| Location | PX4 motor | Sensors on that arm |
-|---|---|---|
-| L1 | 1 | mic1 / accel1 |
-| L2 | 3 | mic3 / accel3 |
-| L3 | 2 | mic2 / accel2 |
-| L4 | 4 | mic4 / accel4 |
+Before each setup, spin each motor and check that it pushes air **down**. Motor spin direction depends on how the three motor wires are connected, so it can change when motors are swapped. To reverse a motor, disconnect the battery first, then swap any two of its three wires.
 
-Set in `LOCATION_TO_MOTOR` in `plan_runner.py`. Motor N driving arm N, with sensor N on it, was verified on the rig with `motor_test_runnerF.py` mode 3 / C1 plus the sensor data.
+Setup 1 was recorded before this numbering: `test_plan_updated.xlsx` lists its L2/L3 rows by the arm that really ran, so HTrain004–006 are arm 3 and HTrain007–009 are arm 2. Their recording folders keep the old `S1-L2`/`S1-L3` names and `Location` values; `motor_channel` in `meta.json` is the arm that ran.
 
 ### Where recordings go
 ```
 <repo>/recordings/
     progress.json                        which File IDs are done
-    20261103_153012/                     one folder per session
-        HTrain001_S1-L1-C1/
+    Setup_3/                             one folder per setup, however many times you restart
+        PTest001_S3-L1-C1/
             mic.csv  accel.csv  meta.json  (data.npz with --formats NPZ)
 ```
+Setup 1 is still in `recordings/20261103_150657/`; `progress.json` lists every run's folder.
+
+Setup 2 recordings can run up to ~182 s, with the motor off for up to ~2 s at the end. Trim them to 180 s when splitting into clips.
+
 `meta.json` holds the full plan row (Setup, Location, Motor, Prop, Class, Dataset, Role) plus `motor_channel`, throttle, duration, measured sample rates, and link health (`seq_gaps`, `time_gaps`, `corrupt_blocks`). The sensors that belong to the running motor are mic/accel number `motor_channel`.
 
 `recordings/` is git-ignored: the full plan is ~3 GB of CSV. Copy the session folders to the team drive instead of committing them.
