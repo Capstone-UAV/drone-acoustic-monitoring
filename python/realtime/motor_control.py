@@ -238,5 +238,6 @@ class MotorController(threading.Thread):
                 except Exception as e:
                     self.note(f"stop command failed: {e}", "error")
                 time.sleep(0.05)
-            self.post("motor", state="stopped", motor=plan.motor, step_end=True)
+            self.post("motor", state="stopped", motor=plan.motor, step_end=True,
+                      completed=not self.stop_event.is_set())
             self.note(f"motor {plan.motor} stop sent")

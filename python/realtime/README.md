@@ -59,7 +59,7 @@ Open log folder.
 ### Spinning the motor from the window
 
 **Run motor...** opens a dialog: motor 1 to 4, and up to three steps of throttle % and seconds (default
-C1 25%, C2 35%, C3 55%, 30 s each, run back to back). **Props on**: tick the safety box, then Run.
+C1 25%, C2 35%, C3 55%, 50 s each, run back to back). **Props on**: tick the safety box, then Run.
 
 - RPM can't be set directly. PX4's motor test takes throttle %, so the dialog shows the RPM each throttle
   gave on the r2 rig, and the window shows the measured RPM. The RPM plot marks the commanded throttle in orange.
@@ -72,6 +72,13 @@ C1 25%, C2 35%, C3 55%, 30 s each, run back to back). **Props on**: tick the saf
 - It talks only to the CubePilot (found by USB vendor ID) through `plan_runner.CubePilot`, never to the sensor
   ports, so don't run `plan_runner.py` at the same time.
 - `--motor-dry-run` goes through the whole flow without sending anything.
+- Why 50 s per step: each throttle change costs about 3 s before data counts as settled (3 matching 1 s
+  RPM labels), plus the real ramp. The first verdict needs 20 s settled in every step and comes about 23 s
+  into the last step; each further verdict needs 10 s more. So 30 s steps give 1 verdict with little margin,
+  50 s give about 3 (at about 23, 33 and 43 s into C3).
+- When the run ends the banner shows a **run summary** (all verdicts of that run, SAFE / FAULT / MIXED /
+  NO VERDICT) and a row is added to `runs.csv` in the log folder. The engine is reset when the motor starts,
+  so a run's verdicts never mix in an earlier spin.
 
 Logs go to `recordings/realtime/<date_time>_<location>_debug/`: the same `status.csv`, `verdicts.csv` and
 `run.json` as `live_detect.py`, plus `features.csv` (all 270 features of every scored window) and `events.log`.

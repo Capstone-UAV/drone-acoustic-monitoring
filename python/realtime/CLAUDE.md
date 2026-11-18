@@ -107,7 +107,7 @@ and report it.
 Replay a manifest group first: `--replay-dir recordings --group S3-L4 --start`. Before trusting it on a new
 machine run `python python/realtime/check_debug_session.py --rec recordings` (all lines must say OK).
 To spin the motor from the same window: **Run motor...** (motor, throttle % and seconds per step; default
-C1 25% / C2 35% / C3 55%, 30 s each, back to back). It can start the Live detector first and waits for both
+C1 25% / C2 35% / C3 55%, 50 s each, back to back; about 3 verdicts, then a run summary). It can start the Live detector first and waits for both
 boards before the motor starts. **STOP MOTORS** or **Esc** stops it. Check the flow without spinning:
 `--motor-dry-run`. Needs `pymavlink` and `openpyxl` too (it reuses `plan_runner.CubePilot`).
 When something looks wrong, press Save snapshot and read the `snapshot_*.json` in the log folder: it has the

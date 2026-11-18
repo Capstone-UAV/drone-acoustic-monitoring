@@ -59,6 +59,8 @@ WAVE_S = 2.0
 SPEEDS = {"real time": 1.0, "2x": 2.0, "5x": 5.0, "10x": 10.0, "max": 0.0}
 COND_COLORS = {"OFF": "#9e9e9e", "C1": "#1f77b4", "C2": "#2ca02c", "C3": "#d62728"}
 SENSORS = ("mic", "ax", "ay", "az")
+DEFAULT_STEP_S = 50.0
+SUMMARY_DELAY_MS = 2500        # wait for a verdict from the last buffered data before summarizing a run
 
 
 @dataclass(frozen=True)
@@ -362,6 +364,8 @@ class App:
         self.motor_running = False
         self.pending_plan: MotorPlan | None = None
         self.motor_marks: list[dict] = []   # commanded steps on the engine time axis, for the RPM plot
+        self.run: dict | None = None        # the motor run being summarized
+        self.summary_shown = False          # keep the run summary on the banner until the next run
         root.title("AeroSense detector - debug" + ("  [MOTOR DRY RUN]" if args.motor_dry_run else ""))
         root.geometry("1600x980")
         self._build()
@@ -606,6 +610,8 @@ class App:
         plan.validate()
         if self.motor_running or self.pending_plan is not None:
             raise ValueError("A motor run is already active or waiting. Press STOP first.")
+        if self.run is not None:
+            raise ValueError("The last run's summary is still being made; try again in a few seconds.")
         alive = self.session is not None and self.session.is_alive()
         if not self.args.motor_dry_run:
             if alive and self.session.cfg.mode != "live":
@@ -634,7 +640,60 @@ class App:
     def _dispatch(self, plan: MotorPlan):
         self.pending_plan = None
         self.motor_running = True
+        if self.session is not None and self.session.is_alive():
+            # Fresh collection, so this run's verdicts never mix in steps from an earlier spin.
+            self.session.reset_flag = True
+        self.run = dict(plan=plan, location=self.loc_var.get(), verdicts=[], completed=None,
+                        started=datetime.now())
+        self.summary_shown = False
         self.motor.run_plan(plan)
+
+    def _summarize_run(self):
+        run, self.run = self.run, None
+        if run is None:
+            return
+        plan, v = run["plan"], run["verdicts"]
+        cutoff = v[-1]["cutoff"] if v else self.session.model.cutoff if self.session else float("nan")
+        head = f"MOTOR {plan.motor} ({run['location']})"
+        early = "" if run["completed"] else "  (stopped early)"
+        if not v:
+            got = self.last_status["collected"] if self.last_status else {}
+            short = ", ".join(f"{c} {got.get(c, 0):.0f} s" for c in DEFAULT_BANDS)
+            text, color = f"{head}: NO VERDICT{early}   settled {short} (need 20 each)", "#9e9e9e"
+            detail = "a step never reached 20 s settled: check RPM vs bands, battery, location"
+        else:
+            n_fault = sum(x["verdict"] == "FAULT DETECTED" for x in v)
+            scores = " / ".join(f"{x['score']:.1f}" for x in v)
+            border = any(abs(x["score"] - x["cutoff"]) < 0.15 * x["cutoff"] for x in v)
+            if n_fault == 0:
+                word, color = "SAFE TO FLY", "#2e7d32"
+            elif n_fault == len(v):
+                word, color = "FAULT DETECTED", "#c62828"
+            else:
+                word, color = "MIXED", "#ef6c00"
+            text = (f"{head}: {word}   {n_fault} of {len(v)} verdicts fault   scores {scores} "
+                    f"(cutoff {cutoff:.1f}){'  borderline' if border else ''}{early}")
+            detail = "judge from all verdicts; borderline or mixed means repeat the run"
+        self._set_banner(text, color)
+        self.summary_shown = True
+        level = "fault" if color == "#c62828" else "safe" if color == "#2e7d32" else "warn"
+        msg = f"RUN SUMMARY  {text}  [{detail}]"
+        if self.session is not None and self.session.is_alive():
+            self.session.note(msg, level)
+        else:
+            self._log_line(msg, level)
+        if self.session is not None:
+            path = self.session.folder / "runs.csv"
+            new = not path.exists()
+            with open(path, "a", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["started", "location", "motor", "steps", "completed", "verdicts", "fault_verdicts",
+                                "scores", "cutoff", "summary"])
+                w.writerow([f"{run['started']:%Y-%m-%d %H:%M:%S}", run["location"], plan.motor,
+                            " ".join(f"{s.percent:g}%x{s.seconds:g}s" for s in plan.steps), int(bool(run["completed"])),
+                            len(v), sum(x["verdict"] == "FAULT DETECTED" for x in v),
+                            " ".join(f"{x['score']:.2f}" for x in v), f"{cutoff:.2f}", text])
 
     def _motor_note(self, text: str, level: str):
         if self.session is not None and self.session.is_alive():
@@ -658,6 +717,10 @@ class App:
         elif state == "stopped":
             if self.motor_marks and self.motor_marks[-1]["t1"] is None:
                 self.motor_marks[-1]["t1"] = t_eng
+            if self.run is not None:
+                self.run["completed"] = kw.get("completed", False)
+                self.motor_lbl.config(fg="#b26a00", text="motor stopped: waiting for the last verdict...")
+                self.root.after(SUMMARY_DELAY_MS, self._summarize_run)
         elif state == "idle":
             self.motor_running = False
             self.motor_lbl.config(fg="#222", text="motor: idle")
@@ -696,7 +759,7 @@ class App:
                 s = e["collected"].get(c, 0.0)
                 pb["value"] = min(s, 20)
                 val.config(text=f"{s:.0f} s" + (" ready" if s >= 20 else ""))
-            if self.last_verdict is None:
+            if self.last_verdict is None and not self.summary_shown:
                 missing = [c for c, s in e["collected"].items() if s < 20]
                 self._set_banner(f"COLLECTING  ({e['state']}{' settled' if e['settled'] else ''})  "
                                  f"still need: {', '.join(missing) or '-'}", "#616161")
@@ -708,6 +771,8 @@ class App:
             e = kw["e"]
             self.last_verdict = kw
             self.verdicts.append(e)
+            if self.run is not None:
+                self.run["verdicts"].append(e)
             fault = e["verdict"] == "FAULT DETECTED"
             margin = e["score"] - e["cutoff"]
             border = abs(margin) < 0.15 * e["cutoff"]
@@ -1024,7 +1089,7 @@ class MotorDialog:
             tk.Label(w, text=head, font=("Segoe UI", 9, "bold")).grid(row=2, column=col, sticky="w", **pad)
         self.rows = []
         for i, (cond, (pct, rpm)) in enumerate(PRESETS.items()):
-            use, p, s = tk.BooleanVar(value=True), tk.StringVar(value=f"{pct:g}"), tk.StringVar(value="30")
+            use, p, s = tk.BooleanVar(value=True), tk.StringVar(value=f"{pct:g}"), tk.StringVar(value=f"{DEFAULT_STEP_S:g}")
             r = 3 + i
             ttk.Checkbutton(w, variable=use, command=self._update).grid(row=r, column=0, **pad)
             tk.Label(w, text=cond, fg=COND_COLORS[cond], font=("Segoe UI", 10, "bold")).grid(row=r, column=1, **pad)
@@ -1038,7 +1103,8 @@ class MotorDialog:
         tk.Label(w, justify="left", fg="#555", text=(
             f"RPM can't be set directly: the motor test sends throttle %. Watch the measured RPM in the window.\n"
             f"Limits: {MAX_PERCENT:g}% throttle, {MAX_STEP_S:g} s per step. Steps run back to back without stopping.\n"
-            f"The model needs 20 s settled per step (C1, C2, C3), so use 30 s or more each.")
+            f"The model needs 20 s settled per step; the first ~5 s of each step are dropped while it settles.\n"
+            f"50 s per step gives about 3 verdicts; 30 s gives about 1. A summary shows when the run ends.")
                  ).grid(row=6, column=0, columnspan=6, sticky="w", **pad)
 
         self.live_var = tk.BooleanVar(value=True)
