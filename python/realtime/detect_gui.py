@@ -1103,7 +1103,7 @@ class MotorDialog:
         tk.Label(w, justify="left", fg="#555", text=(
             f"RPM can't be set directly: the motor test sends throttle %. Watch the measured RPM in the window.\n"
             f"Limits: {MAX_PERCENT:g}% throttle, {MAX_STEP_S:g} s per step. Steps run back to back without stopping.\n"
-            f"The model needs 20 s settled per step; the first ~5 s of each step are dropped while it settles.\n"
+            f"The model needs 20 s settled per step; the first 3-4 s of each step are dropped while it settles.\n"
             f"50 s per step gives about 3 verdicts; 30 s gives about 1. A summary shows when the run ends.")
                  ).grid(row=6, column=0, columnspan=6, sticky="w", **pad)
 
