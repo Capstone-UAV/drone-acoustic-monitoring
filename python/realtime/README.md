@@ -56,6 +56,9 @@ Buttons: Reset engine (clear collected data), Mark segment break, Pause plots, S
 window PNG, JSON with every feature value, z and term of the last verdict, panel text and events),
 Open log folder.
 
+Ports: leave Ports empty and Live scans every USB serial port except the CubePilot (USB vendor 0x2DAE).
+The boards identify themselves (mic ID 1, accel ID 2), so the order doesn't matter. Type ports only to force them.
+
 ### Spinning the motor from the window
 
 **Run motor...** opens a dialog: motor 1 to 4, and up to three steps of throttle % and seconds (default

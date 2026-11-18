@@ -71,7 +71,8 @@ and report it.
 
 ## Step 2: live run at the rig
 
-1. Plug in both ESP32 boards. Default ports: mic board COM9, accel board COM10. Close the Arduino
+1. Plug in both ESP32 boards. `detect_gui.py` scans every USB serial port except the CubePilot and the boards
+   identify themselves; `live_detect.py` defaults to COM9 COM10. Close the Arduino
    Serial Monitor and `drone_viewer.py` first (only one program can open a port).
 2. Ask the human which location is being tested (L1 to L4). Use the same label as the test plan /
    `plan_runner.py`. The script reads the sensors of arm N for location LN.

@@ -59,6 +59,7 @@ WAVE_S = 2.0
 SPEEDS = {"real time": 1.0, "2x": 2.0, "5x": 5.0, "10x": 10.0, "max": 0.0}
 COND_COLORS = {"OFF": "#9e9e9e", "C1": "#1f77b4", "C2": "#2ca02c", "C3": "#d62728"}
 SENSORS = ("mic", "ax", "ay", "az")
+CUBEPILOT_VID = 0x2DAE         # same as plan_runner: never open the flight controller as a sensor port
 DEFAULT_STEP_S = 50.0
 SUMMARY_DELAY_MS = 2500        # wait for a verdict from the last buffered data before summarizing a run
 
@@ -90,6 +91,13 @@ def load_all(folder: Path) -> tuple[np.ndarray, np.ndarray]:
     m = mic[(mic.time_s >= t0) & (mic.time_s <= t1)][mcols].to_numpy(np.float32)
     a = acc[(acc.time_s >= t0) & (acc.time_s <= t1)][acols].to_numpy(np.float32)
     return m, a
+
+
+def sensor_ports() -> list[str]:
+    """Every USB serial port except the CubePilot. Boards identify themselves (mic ID 1, accel ID 2),
+    so the order doesn't matter; ports that send no board data are skipped by open_boards."""
+    from serial.tools import list_ports
+    return [p.device for p in list_ports.comports() if p.vid is not None and p.vid != CUBEPILOT_VID]
 
 
 def manifest_groups(rec_dir: Path) -> dict[str, pd.DataFrame]:
@@ -278,8 +286,10 @@ class Session(threading.Thread):
         self.note("Replay finished")
 
     def _live(self):
-        from drone_viewer import DEFAULT_PORTS, open_boards
-        ports = list(self.cfg.ports) or DEFAULT_PORTS
+        from drone_viewer import open_boards
+        ports = list(self.cfg.ports) or sensor_ports()
+        if not ports:
+            raise SystemExit("No USB serial ports found besides the CubePilot. Are the ESP32 boards plugged in?")
         self.note(f"Opening {', '.join(ports)} at {self.cfg.baud} baud")
         boards = open_boards(ports, self.cfg.baud)
         for b, r in boards.items():
