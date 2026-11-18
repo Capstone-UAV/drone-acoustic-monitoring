@@ -1,0 +1,60 @@
+# AeroSense real-time fault detection
+
+Listens to the two ESP32 boards while one motor runs and prints **SAFE TO FLY** or **FAULT DETECTED**.
+
+**Listen only.** These scripts never command the motors. Spin the motor the usual way
+(`plan_runner.py`, QGroundControl). Props on: follow the normal rig safety steps.
+
+## Test sequence (one location at a time)
+
+1. Start the detector: `python python/realtime/live_detect.py --location L1`
+2. Spin motor 1 through C1, C2 and C3 and hold each step for at least 25 s. Any order works.
+3. The script works out the throttle step from RPM, keeps only settled data, and gives the first
+   verdict once each step has 20 s. It then updates every 10 s of new data.
+
+Default RPM bands: C1 4300 to 5370, C2 5370 to 6500, C3 6500 to 9000 (from the r2 recordings:
+C1 about 5000, C2 about 5750, C3 about 7450). Watch the RPM column. If a step lands in the wrong band,
+pass your own: `--bands '{"C1":[4300,5370],"C2":[5370,6500],"C3":[6500,9000]}'`.
+
+Logs: `recordings/realtime/<date_time>_<location>/status.csv` and `verdicts.csv` (git ignored).
+
+## Replay (no rig needed)
+
+```
+python python/realtime/live_detect.py --location L4 --replay <C1 folder> <C2 folder> <C3 folder>
+```
+Folders are recordings with `mic.csv` and `accel.csv` (drone_viewer / plan_runner format).
+`--speed 1` replays in real time; the default runs as fast as possible.
+
+## Validation
+
+```
+python python/realtime/validate_replay.py --r2 <r2 release folder> --ml <ML-diagnostics R2_modeling folder>
+```
+Checks the feature code matches the training code, then replays every r2 holdout group.
+Result on 2026-11-18 (verdict updates per group):
+
+| Group | Truth | Fault verdicts |
+|---|---|---|
+| S2 L4 MH4+PH4 | healthy | 0 of 16 |
+| S1 L4 MH4+PH4 | healthy (HTest003 battery sag) | 9 of 14 |
+| S3 L1 MH3+PF1 | prop fault | 7 of 7 |
+| S3 L2 MH1+PF2 | prop fault | 3 of 7 |
+| S3 L3 MF1+PH3 | motor fault | 6 of 7 |
+| S3 L4 MF2+PH4 | motor fault | 7 of 7 |
+
+## Model
+
+`models/aerosense_r2_v1.npz` + `.json`, exported by `export_realtime_model.py` in Capstone-UAV/ML-diagnostics
+(branch feature/r2-modeling). Mahalanobis distance from healthy, trained on healthy S1 + S2 L1 to L3,
+mic + accel, all three throttle steps, 20 s per step scored as three 10 s windows (median vote),
+cutoff = 90th percentile of out-of-group training scores (21.72).
+
+## Known limits
+
+- Healthy test data is one motor + prop pairing. A pairing never seen in training can false-alarm.
+- Prop faults are missed more often than motor faults.
+- Battery sag lowers RPM; a sagging C3 can fall into the C2 band. Use a charged battery.
+- `aerosense_features.py` is a copy of the training feature code. Change both together and re-export.
+
+Needs: `pip install pyserial numpy scipy pandas matplotlib`
