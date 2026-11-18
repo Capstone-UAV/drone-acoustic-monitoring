@@ -31,7 +31,11 @@ vibration are from healthy. Details are in `README.md` in this folder.
 
 ## Safety rules (do not break these)
 
-1. `live_detect.py`, `detect_gui.py`, `check_debug_session.py` and `validate_replay.py` only read data. They never move a motor. Running them is safe.
+1. `live_detect.py`, `check_debug_session.py` and `validate_replay.py` only read data. They never move a motor.
+   `detect_gui.py` only reads data **unless someone presses Run motor... without `--motor-dry-run`**: that spins a
+   motor with props on (`motor_control.py`). Claude may launch `detect_gui.py` and test the motor flow only with
+   `--motor-dry-run`. Never press Run, call `request_motor_run`/`MotorController.run_plan` in real mode, or tell
+   the human it is safe to; the human at the rig does that.
 2. `python/software_integration/plan_runner.py`, `motor_test_runnerF.py` and `motor_hold.py` spin motors **with props on**.
    Never run them yourself. Only a human at the rig starts the motors. If asked to, use `--dry-run`
    only, or tell the human to run the command themselves.
@@ -102,6 +106,10 @@ and report it.
 (board health, RPM and step, settled seconds, spectra, score history, per-feature score terms, event log).
 Replay a manifest group first: `--replay-dir recordings --group S3-L4 --start`. Before trusting it on a new
 machine run `python python/realtime/check_debug_session.py --rec recordings` (all lines must say OK).
+To spin the motor from the same window: **Run motor...** (motor, throttle % and seconds per step; default
+C1 25% / C2 35% / C3 55%, 30 s each, back to back). It can start the Live detector first and waits for both
+boards before the motor starts. **STOP MOTORS** or **Esc** stops it. Check the flow without spinning:
+`--motor-dry-run`. Needs `pymavlink` and `openpyxl` too (it reuses `plan_runner.CubePilot`).
 When something looks wrong, press Save snapshot and read the `snapshot_*.json` in the log folder: it has the
 panel text, events and every feature value, z and score term of the last verdict.
 
@@ -151,6 +159,7 @@ Raw files are about 20 MB per minute of listening (a 4 min run is about 80 MB); 
 | `validate_replay.py` | Checks features and replays the r2 holdout groups |
 | `detect_gui.py` | Debug window: live or replay, all intermediate values on screen |
 | `debug_model.py` | Model subclass that records scored rows and splits scores into per-feature terms |
+| `motor_control.py` | Spins one motor through throttle steps over the CubePilot (props on); used by the Run motor button |
 | `check_debug_session.py` | Headless check that the debug window's pipeline matches the plain Engine |
 | `models/aerosense_r2_v1.*` | Exported model: arrays, feature order, cutoff, provenance |
 

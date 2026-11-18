@@ -56,6 +56,23 @@ Buttons: Reset engine (clear collected data), Mark segment break, Pause plots, S
 window PNG, JSON with every feature value, z and term of the last verdict, panel text and events),
 Open log folder.
 
+### Spinning the motor from the window
+
+**Run motor...** opens a dialog: motor 1 to 4, and up to three steps of throttle % and seconds (default
+C1 25%, C2 35%, C3 55%, 30 s each, run back to back). **Props on**: tick the safety box, then Run.
+
+- RPM can't be set directly. PX4's motor test takes throttle %, so the dialog shows the RPM each throttle
+  gave on the r2 rig, and the window shows the measured RPM. The RPM plot marks the commanded throttle in orange.
+- "Start the Live detector first" starts listening on that motor's arm and only starts the motor once both
+  boards stream. If the detector stops while the motor runs, the motor is stopped.
+- **STOP MOTORS** (or **Esc**, from anywhere in the window) stops it within about 0.5 s. Each command also carries
+  a 2 s timeout, so PX4 stops the motor by itself if the program hangs. Closing the window stops all motors.
+- Limits: 60% throttle, 300 s per step. A run is refused at or below `--min-battery` (default 50%) and stopped
+  when the battery reads low twice in a row.
+- It talks only to the CubePilot (found by USB vendor ID) through `plan_runner.CubePilot`, never to the sensor
+  ports, so don't run `plan_runner.py` at the same time.
+- `--motor-dry-run` goes through the whole flow without sending anything.
+
 Logs go to `recordings/realtime/<date_time>_<location>_debug/`: the same `status.csv`, `verdicts.csv` and
 `run.json` as `live_detect.py`, plus `features.csv` (all 270 features of every scored window) and `events.log`.
 
@@ -96,4 +113,4 @@ cutoff = 90th percentile of out-of-group training scores (21.72).
 - Battery sag lowers RPM; a sagging C3 can fall into the C2 band. Use a charged battery.
 - `aerosense_features.py` is a copy of the training feature code. Change both together and re-export.
 
-Needs: `pip install pyserial numpy scipy pandas matplotlib` (plus `pillow` for the window screenshot in snapshots)
+Needs: `pip install pyserial numpy scipy pandas matplotlib` (plus `pillow` for the window screenshot in snapshots, `pymavlink` and `openpyxl` for Run motor)
