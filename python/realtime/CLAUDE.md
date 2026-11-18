@@ -31,7 +31,7 @@ vibration are from healthy. Details are in `README.md` in this folder.
 
 ## Safety rules (do not break these)
 
-1. `live_detect.py` and `validate_replay.py` only read data. They never move a motor. Running them is safe.
+1. `live_detect.py`, `detect_gui.py`, `check_debug_session.py` and `validate_replay.py` only read data. They never move a motor. Running them is safe.
 2. `python/software_integration/plan_runner.py`, `motor_test_runnerF.py` and `motor_hold.py` spin motors **with props on**.
    Never run them yourself. Only a human at the rig starts the motors. If asked to, use `--dry-run`
    only, or tell the human to run the command themselves.
@@ -96,6 +96,15 @@ and report it.
    Live and replay verdicts should match within about 0.1. If live scores are high but the replay of
    the same files is low, the problem is in the live path. If both are high, it is in the data.
 
+## Debug window (preferred for testing)
+
+`python python/realtime/detect_gui.py` opens a window with the same detector plus every intermediate value
+(board health, RPM and step, settled seconds, spectra, score history, per-feature score terms, event log).
+Replay a manifest group first: `--replay-dir recordings --group S3-L4 --start`. Before trusting it on a new
+machine run `python python/realtime/check_debug_session.py --rec recordings` (all lines must say OK).
+When something looks wrong, press Save snapshot and read the `snapshot_*.json` in the log folder: it has the
+panel text, events and every feature value, z and score term of the last verdict.
+
 ## Reading the result
 
 ```
@@ -140,6 +149,9 @@ Raw files are about 20 MB per minute of listening (a 4 min run is about 80 MB); 
 | `aerosense_features.py` | Feature code, an exact copy of the training code |
 | `aerosense_model.py` | Loads `models/*.npz` + `.json` and scores (numpy only) |
 | `validate_replay.py` | Checks features and replays the r2 holdout groups |
+| `detect_gui.py` | Debug window: live or replay, all intermediate values on screen |
+| `debug_model.py` | Model subclass that records scored rows and splits scores into per-feature terms |
+| `check_debug_session.py` | Headless check that the debug window's pipeline matches the plain Engine |
 | `models/aerosense_r2_v1.*` | Exported model: arrays, feature order, cutoff, provenance |
 
 Live serial reading reuses `Reader` / `open_boards` from `python/drone_viewer.py` and the packet parser

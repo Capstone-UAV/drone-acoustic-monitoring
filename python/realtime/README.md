@@ -31,6 +31,40 @@ python python/realtime/live_detect.py --location L4 --replay <C1 folder> <C2 fol
 Folders are recordings with `mic.csv` and `accel.csv` (drone_viewer / plan_runner format).
 `--speed 1` replays in real time; the default runs as fast as possible.
 
+## Debug window
+
+`detect_gui.py` runs the same Engine and model in a window that shows every step on the way to the verdict.
+Listen only, like `live_detect.py`.
+
+```
+python python/realtime/detect_gui.py                                   # pick Live or Replay in the window
+python python/realtime/detect_gui.py --replay-dir recordings --group S3-L4 --start
+```
+
+| Part of the window | What it tells you |
+|---|---|
+| Banner | Verdict, score vs cutoff, "borderline" (within 15% of the cutoff), "features missing" |
+| Data source | Live: per board port, measured vs nominal rate, sample count, seq/time gaps, corrupt packets, data age, backlog, host start offset. Replay: file and position |
+| Engine | Step (OFF/C1/C2/C3), RPM and which band it falls in, blade-pass prominence vs the minimum, the last 3 labels that decide "settled", running and ready seconds |
+| Per-arm levels | Mic RMS and accel vibration of all four arms; flags when another arm is louder than the selected one (a wrong `Location` hint) |
+| Progress bars | Settled seconds per step (20 needed) |
+| Plots | Own-arm mic and accel waveforms (CLIPPING flag), mic spectrum with the detected blade-pass peak and band ranges, RPM over the whole session coloured by step, score history with window scores and cutoff, top 12 feature terms |
+| Score breakdown | The median window's score split exactly into per-feature terms (they sum to the score), grouped by step and by sensor, plus top PCs and clipped z-values |
+| Events | State changes, verdicts, gaps, corrupt packets, stalled boards, missing features, errors |
+
+Buttons: Reset engine (clear collected data), Mark segment break, Pause plots, Save snapshot (plots PNG,
+window PNG, JSON with every feature value, z and term of the last verdict, panel text and events),
+Open log folder.
+
+Logs go to `recordings/realtime/<date_time>_<location>_debug/`: the same `status.csv`, `verdicts.csv` and
+`run.json` as `live_detect.py`, plus `features.csv` (all 270 features of every scored window) and `events.log`.
+
+Headless self-check (no window, no rig): `python python/realtime/check_debug_session.py --rec recordings`.
+It replays the holdout groups through the window's pipeline and the plain Engine and checks they agree
+and that the score terms add up.
+
+`debug_model.py` subclasses `Model` only to record inputs and explain scores. Scoring is unchanged.
+
 ## Validation
 
 ```
@@ -62,4 +96,4 @@ cutoff = 90th percentile of out-of-group training scores (21.72).
 - Battery sag lowers RPM; a sagging C3 can fall into the C2 band. Use a charged battery.
 - `aerosense_features.py` is a copy of the training feature code. Change both together and re-export.
 
-Needs: `pip install pyserial numpy scipy pandas matplotlib`
+Needs: `pip install pyserial numpy scipy pandas matplotlib` (plus `pillow` for the window screenshot in snapshots)
