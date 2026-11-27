@@ -14,6 +14,19 @@ The model was trained offline on healthy recordings only (repo Capstone-UAV/ML-d
 branch feature/r2-modeling, `R2_modeling/export_realtime_model.py`). It scores how far the sound and
 vibration are from healthy. Details are in `README.md` in this folder.
 
+## Current status (read first, updated 2026-11-27)
+
+- 2026-11-18 first live run: healthy L4 (MH4 + PH4) gave FAULT DETECTED on every update, scores 34 to 40
+  (cutoff 21.7). The same arm recorded the same day and replayed offline scores about 5 to 6. Cause unknown.
+  Suspects: the live serial path, board timing, arm 4 wiring, battery. No raw data was saved that day.
+- Since 2026-11-27 live runs save the raw stream (`mic.csv`, `accel.csv`, `meta.json`) by default, so every
+  live run can be replayed afterwards. Always keep this on during tests.
+- Offline, scores are high in the first ~30 s after a motor starts. Hold each throttle step **60 s**, not
+  25 s, so the later verdicts use data after that warm-up. Do not judge from the first verdict.
+- `plan_runner.py` opens the same ESP32 ports, so it cannot run while `live_detect.py` listens. During live
+  tests the motor is spun another way (QGroundControl motor test or a script that does not open COM9/COM10).
+- The day plan for live tests is a Claude Doc ("Live Test Day Plan") owned by Abhishek; ask him for it.
+
 ## Safety rules (do not break these)
 
 1. `live_detect.py` and `validate_replay.py` only read data. They never move a motor. Running them is safe.
@@ -62,14 +75,22 @@ and report it.
    ```
    Other ports: `--ports COM3 COM6` (any order; the boards identify themselves).
    Fewer lines on screen: `--quiet` (verdicts only).
-4. Tell the human to spin that motor and hold **C1, C2 and C3 for at least 25 s each**, in any order.
-   (plan_runner throttles: C1 25%, C2 35%, C3 55%.)
+   Add a note with the hardware and battery voltage, it is stored in `meta.json`:
+   `--note "S6 L4 MH4+PH4, battery 16.6 V"`.
+4. Tell the human to spin that motor and hold **C1, C2 and C3 for 60 s each**, in order C1, C2, C3.
+   (plan_runner throttles: C1 25%, C2 35%, C3 55%.) 25 s per step is the minimum for a verdict, but the
+   first ~30 s after a start score high, so 60 s holds give verdicts from settled data.
 5. Watch the status lines:
    - `RPM` should read roughly C1 ~5000, C2 ~5750, C3 ~7450, and the step name should match.
    - `settled` means that second of data is being kept.
    - `collected` counts seconds per step; each needs 20.
 6. The first verdict appears once all three steps have 20 s. It updates every 10 s after that.
-7. Ctrl+C to stop. The log folder path is printed at the end.
+7. Ctrl+C **once** to stop. The script then writes the raw data; wait for `Raw data saved` and the
+   log folder path. A second Ctrl+C during saving loses the raw files.
+8. Check the raw save right away by replaying it:
+   `python python/realtime/live_detect.py --location L4 --replay <that log folder> --quiet`.
+   Live and replay verdicts should match within about 0.1. If live scores are high but the replay of
+   the same files is low, the problem is in the live path. If both are high, it is in the data.
 
 ## Reading the result
 
@@ -83,7 +104,10 @@ window scores 6.1, 6.6, 7.0   RPM C1 5003  C2 5708  C3 7439
 - `warning: N features could not be computed` means some inputs were missing. Treat that verdict as unreliable.
 
 Logs: `recordings/realtime/<date_time>_<location>/` holds `status.csv` (each second: step, RPM),
-`verdicts.csv` (each verdict) and `run.json` (the settings used).
+`verdicts.csv` (each verdict), `run.json` (the settings used) and, for live runs, the raw
+`mic.csv`, `accel.csv` (all 4 mics, all 12 accel axes, same format as plan_runner) and `meta.json`
+(board rates, packet gaps, location, cutoff, note). `--no-raw` turns raw saving off; do not use it in tests.
+Raw files are about 20 MB per minute of listening (a 4 min run is about 80 MB); they are git ignored with the rest of `recordings/`.
 
 ## Troubleshooting
 

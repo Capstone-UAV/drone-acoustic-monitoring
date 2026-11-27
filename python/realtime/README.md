@@ -8,7 +8,9 @@ Listens to the two ESP32 boards while one motor runs and prints **SAFE TO FLY** 
 ## Test sequence (one location at a time)
 
 1. Start the detector: `python python/realtime/live_detect.py --location L1`
-2. Spin motor 1 through C1, C2 and C3 and hold each step for at least 25 s. Any order works.
+2. Spin motor 1 through C1, C2 and C3 and hold each step for 60 s (25 s is the minimum for a verdict, but the
+   first ~30 s after a start score high). Any order works. `plan_runner.py` uses the same ports, so spin the motor
+   another way (QGroundControl motor test).
 3. The script works out the throttle step from RPM, keeps only settled data, and gives the first
    verdict once each step has 20 s. It then updates every 10 s of new data.
 
@@ -17,6 +19,9 @@ C1 about 5000, C2 about 5750, C3 about 7450). Watch the RPM column. If a step la
 pass your own: `--bands '{"C1":[4300,5370],"C2":[5370,6500],"C3":[6500,9000]}'`.
 
 Logs: `recordings/realtime/<date_time>_<location>/status.csv` and `verdicts.csv` (git ignored).
+Live runs also save the raw stream there when stopped with Ctrl+C: `mic.csv`, `accel.csv`, `meta.json` in the
+plan_runner format, so a live run can be replayed with `--replay <that folder>`. `--no-raw` turns it off;
+`--note "..."` stores free text (hardware, battery voltage) in `meta.json`.
 
 ## Replay (no rig needed)
 

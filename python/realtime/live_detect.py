@@ -13,7 +13,9 @@ Replay:  python live_detect.py --location L1 --replay <C1 folder> <C2 folder> <C
          (folders hold mic.csv + accel.csv as written by drone_viewer.py / plan_runner.py;
           --speed 1 = real time, 0 = as fast as possible)
 
-Logs go to recordings/realtime/<date_time>_<location>/ (status.csv, verdicts.csv).
+Logs go to recordings/realtime/<date_time>_<location>/ (status.csv, verdicts.csv). Live runs also save
+the raw stream of all channels there (mic.csv, accel.csv, meta.json) when stopped with Ctrl+C, so the run
+can be replayed afterwards: --replay <that folder>. Turn off with --no-raw.
 """
 from __future__ import annotations
 
@@ -112,8 +114,35 @@ def replay(eng: Engine, folders, arm, speed, log, quiet):
     return out
 
 
+# ---------------------------------------------------------------------- raw save
+def save_raw(folder: Path, boards, results, info: dict):
+    """Writes mic.csv, accel.csv and meta.json in the drone_viewer / plan_runner format (all channels),
+    so the run can be replayed with --replay or analysed like any recording."""
+    from drone_viewer import BOARDS, save_csv, with_vibration
+    folder.mkdir(parents=True, exist_ok=True)
+    meta = {"label": info.get("label"), "started": info.get("started"), "formats": ["CSV"],
+            "source": "realtime/live_detect.py", "realtime": info, "boards": {}}
+    for bid, res in results.items():
+        r, cfg = boards[bid], BOARDS[bid]
+        x = res["data"]
+        t0 = r.t_offset + res["start_idx"] / r.rate
+        t = t0 + np.arange(len(x)) / r.rate
+        data, names, n_int = with_vibration(bid, x)
+        save_csv(folder / f"{cfg['name']}.csv", t, data, names, n_int)
+        mr = r.measured_rate()
+        meta["boards"][cfg["name"]] = {
+            "port": r.port, "board_id": bid, "rate_hz": r.rate,
+            "measured_rate_hz": round(mr, 1) if mr else None,
+            "channels": cfg["channels"], "samples": int(len(x)),
+            "duration_s": round(len(x) / r.rate, 3), "start_time_s": round(t0, 6),
+            "seq_gaps": res["seq_gaps"], "time_gaps": res["time_gaps"],
+            "corrupt_blocks": res["corrupt_blocks"],
+        }
+    (folder / "meta.json").write_text(json.dumps(meta, indent=2))
+
+
 # ---------------------------------------------------------------------- live
-def live(eng: Engine, ports, baud, arm, log, quiet):
+def live(eng: Engine, ports, baud, arm, log, quiet, raw_info=None):
     from drone_viewer import DEFAULT_PORTS, open_boards  # serial reader shared with the viewer
     boards = open_boards(ports or DEFAULT_PORTS, baud)
     if 1 not in boards or 2 not in boards:
@@ -121,12 +150,32 @@ def live(eng: Engine, ports, baud, arm, log, quiet):
     mic_r, acc_r = boards[1], boards[2]
     while mic_r.t_offset is None or acc_r.t_offset is None:
         time.sleep(0.05)
+    if raw_info is not None:  # keep every sample of every channel from here until Ctrl+C
+        raw_info["started"] = datetime.now().isoformat(timespec="seconds")
+        for r in boards.values():
+            r.start_rec()
+    try:
+        _listen(eng, boards, arm, log, quiet)
+    finally:
+        for r in boards.values():
+            r.stop_flag = True
+        if raw_info is not None:
+            results = {b: r.stop_rec() for b, r in boards.items()}
+            print("Saving raw data (mic.csv, accel.csv, meta.json). Do not press Ctrl+C again...")
+            save_raw(log.folder, boards, results, raw_info)
+            print(f"Raw data saved: {results[1]['data'].shape[0] / mic_r.rate:.0f} s mic, "
+                  f"{results[2]['data'].shape[0] / acc_r.rate:.0f} s accel, "
+                  f"gaps mic {results[1]['seq_gaps']} accel {results[2]['seq_gaps']}")
+
+
+def _listen(eng: Engine, boards, arm, log, quiet):
+    mic_r, acc_r = boards[1], boards[2]
     # start both streams at the same session time: skip the head of whichever board started first
     skip = {1: max(0.0, acc_r.t_offset - mic_r.t_offset) * mic_r.rate,
             2: max(0.0, mic_r.t_offset - acc_r.t_offset) * acc_r.rate}
     seen = {1: int(round(skip[1])), 2: int(round(skip[2]))}
     gaps0 = {b: (r.seq_gaps, r.time_gaps) for b, r in boards.items()}
-    print(f"Listening on arm {arm}. Spin the motor through C1, C2, C3 (about 25 s each). Ctrl+C to stop.\n")
+    print(f"Listening on arm {arm}. Spin the motor through C1, C2, C3 (hold each 60 s). Ctrl+C to stop.\n")
     try:
         while True:
             time.sleep(POLL_S)
@@ -153,9 +202,6 @@ def live(eng: Engine, ports, baud, arm, log, quiet):
                 log.write(e); show(e, quiet)
     except KeyboardInterrupt:
         print("\nStopped.")
-    finally:
-        for r in boards.values():
-            r.stop_flag = True
 
 
 def main():
@@ -170,6 +216,9 @@ def main():
     ap.add_argument("--min-prominence", type=float, default=MIN_PROMINENCE)
     ap.add_argument("--quiet", action="store_true", help="print verdicts only")
     ap.add_argument("--out", default=str(HERE.parent.parent / "recordings" / "realtime"))
+    ap.add_argument("--no-raw", action="store_true",
+                    help="live only: do not save raw mic.csv / accel.csv (saved by default)")
+    ap.add_argument("--note", default="", help="free text stored in meta.json, e.g. hardware and battery voltage")
     args = ap.parse_args()
 
     arm = arm_of(args.location)
@@ -182,7 +231,10 @@ def main():
         if args.replay:
             replay(eng, args.replay, arm, args.speed, log, args.quiet)
         else:
-            live(eng, args.ports, args.baud, arm, log, args.quiet)
+            raw = None if args.no_raw else dict(label=f"realtime_{args.location.upper()}", location=args.location.upper(),
+                                                arm=arm, model=str(args.model), cutoff=eng.model.cutoff,
+                                                bands=bands, note=args.note)
+            live(eng, args.ports, args.baud, arm, log, args.quiet, raw)
     finally:
         log.close()
         print(f"Log: {folder}")
