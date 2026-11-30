@@ -29,13 +29,16 @@ sys.path.insert(0, str(HERE.parent / "software_integration"))
 
 MAX_PERCENT = 60.0
 MAX_STEP_S = 300.0
+MAX_PAUSE_S = 30.0
 RESEND_S = 0.5
 CMD_TIMEOUT_S = 2.0
 STOP_REPEATS = 3
 LOW_POLLS_TO_STOP = 2
 DEFAULT_MIN_BATTERY_PCT = 50
-# Plan throttles and the shaft RPM they gave in the r2 recordings (open loop: RPM is measured, not set).
-PRESETS = {"C1": (25.0, 5000), "C2": (35.0, 5750), "C3": (55.0, 7450)}
+# Throttle %, the shaft RPM it gave in the r2 recordings (open loop: RPM is measured, not set), and the
+# default hold in seconds, same as motor_hold.py: verdicts only count after C3 has run about 50 s.
+PRESETS = {"C1": (25.0, 5000, 60.0), "C2": (35.0, 5750, 60.0), "C3": (55.0, 7450, 90.0)}
+DEFAULT_PAUSE_S = 5.0          # motor stopped between steps, as in motor_hold.py
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,7 @@ class Step:
 class MotorPlan:
     motor: int
     steps: tuple
+    pause_s: float = 0.0
 
     def validate(self) -> None:
         if self.motor not in (1, 2, 3, 4):
@@ -59,10 +63,12 @@ class MotorPlan:
                 raise ValueError(f"Throttle {s.percent:g}% is outside 0 to {MAX_PERCENT:g}%.")
             if not 0 < s.seconds <= MAX_STEP_S:
                 raise ValueError(f"Step time {s.seconds:g} s is outside 0 to {MAX_STEP_S:g} s.")
+        if not 0 <= self.pause_s <= MAX_PAUSE_S:
+            raise ValueError(f"Pause {self.pause_s:g} s is outside 0 to {MAX_PAUSE_S:g} s.")
 
     @property
     def total_s(self) -> float:
-        return sum(s.seconds for s in self.steps)
+        return sum(s.seconds for s in self.steps) + self.pause_s * (len(self.steps) - 1)
 
 
 class FakeCubePilot:
@@ -181,6 +187,14 @@ class MotorController(threading.Thread):
             time.sleep(0.05)
         self.note("stop sent to all motors")
 
+    def _stop_motor(self, motor: int):
+        for _ in range(STOP_REPEATS):
+            try:
+                self.cp.stop_motor(motor)
+            except Exception as e:
+                self.note(f"stop command failed: {e}", "error")
+            time.sleep(0.05)
+
     def _battery(self, fresh: bool = False):
         try:
             return self.cp.read_battery() if fresh else self.cp.poll_battery()
@@ -202,11 +216,18 @@ class MotorController(threading.Thread):
                                f"{self.min_battery:g}% limit; swap it first")
         else:
             self.note(f"battery {battery['pct']}% {battery['volts']} V")
-        steps = ", ".join(f"{s.percent:g}% {s.seconds:g} s" for s in plan.steps)
+        steps = ", ".join(f"{s.percent:g}% {s.seconds:g} s" for s in plan.steps) +             (f", {plan.pause_s:g} s stopped between steps" if plan.pause_s else "")
         self.note(f"{'DRY RUN ' if self.dry_run else ''}motor {plan.motor}: {steps}", "warn")
         low = 0
         try:
             for i, step in enumerate(plan.steps):
+                if i and plan.pause_s > 0:
+                    self._stop_motor(plan.motor)
+                    self.post("motor", state="paused", motor=plan.motor, step=i, n_steps=len(plan.steps),
+                              seconds=plan.pause_s, battery=battery)
+                    if self.stop_event.wait(plan.pause_s):
+                        self.note(f"motor {plan.motor} stopped by STOP during the pause", "warn")
+                        break
                 self.post("motor", state="running", motor=plan.motor, step=i + 1, n_steps=len(plan.steps),
                           percent=step.percent, seconds=step.seconds, remaining=step.seconds, battery=battery,
                           step_start=True)
@@ -232,12 +253,11 @@ class MotorController(threading.Thread):
                     self.note(f"motor {plan.motor} stopped by STOP during step {i + 1}", "warn")
                     break
         finally:
-            for _ in range(STOP_REPEATS):
-                try:
-                    self.cp.stop_motor(plan.motor)
-                except Exception as e:
-                    self.note(f"stop command failed: {e}", "error")
-                time.sleep(0.05)
+            self._stop_motor(plan.motor)
+            end = self._battery(fresh=True)
+            if end is not None:
+                battery = end
+                self.note(f"battery after run {end['pct']}% {end['volts']} V")
             self.post("motor", state="stopped", motor=plan.motor, step_end=True,
-                      completed=not self.stop_event.is_set())
+                      completed=not self.stop_event.is_set(), battery=battery)
             self.note(f"motor {plan.motor} stop sent")

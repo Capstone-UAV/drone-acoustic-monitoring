@@ -46,9 +46,9 @@ import aerosense_features as af  # noqa: E402
 from aerosense_model import DEFAULT  # noqa: E402
 from debug_model import DebugModel, ScoredWindow  # noqa: E402
 from engine import DEFAULT_BANDS, MIN_PROMINENCE, Engine  # noqa: E402
-from live_detect import Log, arm_of  # noqa: E402
-from motor_control import (DEFAULT_MIN_BATTERY_PCT, MAX_PERCENT, MAX_STEP_S, PRESETS,  # noqa: E402
-                           MotorController, MotorPlan, Step)
+from live_detect import Log, arm_of, load_folder, save_raw  # noqa: E402
+from motor_control import (DEFAULT_MIN_BATTERY_PCT, DEFAULT_PAUSE_S, MAX_PERCENT, MAX_STEP_S,  # noqa: E402
+                           PRESETS, MotorController, MotorPlan, Step)
 
 POLL_S = 0.25
 UI_MS = 200
@@ -60,7 +60,9 @@ SPEEDS = {"real time": 1.0, "2x": 2.0, "5x": 5.0, "10x": 10.0, "max": 0.0}
 COND_COLORS = {"OFF": "#9e9e9e", "C1": "#1f77b4", "C2": "#2ca02c", "C3": "#d62728"}
 SENSORS = ("mic", "ax", "ay", "az")
 CUBEPILOT_VID = 0x2DAE         # same as plan_runner: never open the flight controller as a sensor port
-DEFAULT_STEP_S = 50.0
+# A verdict counts for pass/fail only once every step has this many settled seconds: the first ~30 s
+# after a motor starts score high, and a verdict scores the latest 20 s (LIVE_TEST_2026-11-30.md).
+COUNT_AFTER_S = 50.0
 SUMMARY_DELAY_MS = 2500        # wait for a verdict from the last buffered data before summarizing a run
 
 
@@ -76,6 +78,7 @@ class SessionConfig:
     min_prominence: float = MIN_PROMINENCE
     model: str = DEFAULT
     out: str = str(REPO / "recordings" / "realtime")
+    note: str = ""
 
 
 # ---------------------------------------------------------------------- data loading
@@ -140,6 +143,7 @@ class Session(threading.Thread):
         self._levels = deque(maxlen=int(1 / POLL_S))
         self._source = {}
         self._note_lock = threading.Lock()
+        self.raw_saved = False
 
     def _new_engine(self) -> Engine:
         return Engine(self.model, {k: tuple(v) for k, v in self.cfg.bands.items()}, self.cfg.min_prominence)
@@ -239,6 +243,8 @@ class Session(threading.Thread):
                     scored_at=dict(eng.scored_at), need=eng.obj_s)
 
     def _verdict(self, e: dict):
+        e["collected_min_s"] = min(self.eng._seconds(c) for c in self.eng.bands)
+        e["counted"] = e["collected_min_s"] >= COUNT_AFTER_S
         windows: list[ScoredWindow] = self.model.take()
         for i, w in enumerate(windows):
             self.feat_w.writerow([e["t"], i, f"{w.explanation.score:.4f}", len(w.filled),
@@ -249,8 +255,9 @@ class Session(threading.Thread):
             self.note(f"internal check: explained score differs from model score by {check:.2e}", "error")
         filled = sorted({n for w in windows for n in w.filled})
         lvl = "fault" if e["verdict"] == "FAULT DETECTED" else "safe"
+        tag = "COUNTS" if e["counted"] else f"warm-up, not counted (steps have {e['collected_min_s']:.0f} of {COUNT_AFTER_S:.0f} s)"
         self.note(f"t={e['t']:.0f} s  {e['verdict']}  score {e['score']:.2f} (cutoff {e['cutoff']:.2f})  "
-                  f"windows {', '.join(f'{s:.1f}' for s in e['window_scores'])}", lvl)
+                  f"windows {', '.join(f'{s:.1f}' for s in e['window_scores'])}  [{tag}]", lvl if e["counted"] else "info")
         if filled:
             self.note(f"{len(filled)} features not computable, set to training mean: {', '.join(filled[:8])}"
                       + (" ..." if len(filled) > 8 else ""), "warn")
@@ -297,9 +304,17 @@ class Session(threading.Thread):
         if 1 not in boards or 2 not in boards:
             raise SystemExit("Both the mic board (ID 1) and the accel board (ID 2) are needed.")
         mic_r, acc_r = boards[1], boards[2]
+        recording = False
+        raw_info = dict(label=f"realtime_{self.cfg.location.upper()}", location=self.cfg.location.upper(),
+                        arm=self.arm, model=self.cfg.model, cutoff=self.model.cutoff, bands=self.cfg.bands,
+                        note=self.cfg.note, source_window="detect_gui.py")
         try:
             while mic_r.t_offset is None or acc_r.t_offset is None:
                 time.sleep(0.05)
+            raw_info["started"] = datetime.now().isoformat(timespec="seconds")
+            for r in boards.values():
+                r.start_rec()  # every sample of every channel until Stop, saved for replay
+            recording = True
             start_diff = mic_r.t_offset - acc_r.t_offset
             skip = {1: max(0.0, -start_diff) * mic_r.rate, 2: max(0.0, start_diff) * acc_r.rate}
             seen = {1: int(round(skip[1])), 2: int(round(skip[2]))}
@@ -308,7 +323,7 @@ class Session(threading.Thread):
             stale_warned = {b: False for b in boards}
             t_start = time.monotonic()
             self.note(f"Host start offset mic - accel {start_diff * 1e3:+.1f} ms (approximate, from first packets)")
-            self.note("Listening. Spin the motor through C1, C2, C3, about 25 s each.")
+            self.note("Listening. Use Run motor... (C1 60 s, C2 60 s, C3 90 s).")
             self.post("listening")
             while not self.stop_flag:
                 time.sleep(POLL_S)
@@ -354,6 +369,42 @@ class Session(threading.Thread):
         finally:
             for r in boards.values():
                 r.stop_flag = True
+            if recording:
+                results = {b: r.stop_rec() for b, r in boards.items()}
+                self.note("Saving raw data (mic.csv, accel.csv, meta.json)... keep the window open")
+                self.post("saving")
+                save_raw(self.folder, boards, results, raw_info)
+                self.note(f"Raw data saved: {len(results[1]['data']) / mic_r.rate:.0f} s mic, "
+                          f"{len(results[2]['data']) / acc_r.rate:.0f} s accel, gaps mic {results[1]['seq_gaps']} "
+                          f"accel {results[2]['seq_gaps']}", "warn" if results[1]['seq_gaps'] or results[2]['seq_gaps'] else "info")
+                self.raw_saved = True
+
+
+def replay_verdicts(folder: Path, arm: int, cfg: SessionConfig) -> list[dict]:
+    """Replays a saved live run through a fresh Engine, as `live_detect.py --replay` does, and marks
+    each verdict counted / warm-up with the same rule as the live window."""
+    eng = Engine(DebugModel(cfg.model), {k: tuple(v) for k, v in cfg.bands.items()}, cfg.min_prominence)
+    mic, acc = load_folder(folder, arm)
+    sm, sa = int(POLL_S * eng.mfs), int(POLL_S * eng.afs)
+    out, collected = [], {}
+    for k in range(int(np.ceil(len(mic) / sm))):
+        for e in eng.feed(mic[k * sm:(k + 1) * sm], acc[k * sa:(k + 1) * sa]):
+            if e["kind"] == "status":
+                collected = e["collected"]
+            else:
+                low = min(collected.values()) if collected else 0.0
+                out.append(dict(t=e["t"], verdict=e["verdict"], score=e["score"], cutoff=e["cutoff"],
+                                counted=low >= COUNT_AFTER_S))
+    return out
+
+
+def judge(verdicts: list[dict]) -> tuple[str, list[dict]]:
+    counted = [v for v in verdicts if v.get("counted")]
+    if not counted:
+        return "NO COUNTED VERDICT", counted
+    n_fault = sum(v["verdict"] == "FAULT DETECTED" for v in counted)
+    word = "SAFE TO FLY" if n_fault == 0 else "FAULT DETECTED" if n_fault == len(counted) else "MIXED"
+    return word, counted
 
 
 # ---------------------------------------------------------------------- window
@@ -376,6 +427,8 @@ class App:
         self.motor_marks: list[dict] = []   # commanded steps on the engine time axis, for the RPM plot
         self.run: dict | None = None        # the motor run being summarized
         self.summary_shown = False          # keep the run summary on the banner until the next run
+        self.finish_after = True            # after a motor run: stop detector, save raw, replay, summarize
+        self.awaiting_replay = False
         root.title("AeroSense detector - debug" + ("  [MOTOR DRY RUN]" if args.motor_dry_run else ""))
         root.geometry("1600x980")
         self._build()
@@ -449,6 +502,9 @@ class App:
                                   text="motor: idle" + ("  (DRY RUN: nothing will spin)" if self.args.motor_dry_run
                                                         else "  (PROPS ON when you press Run)"))
         self.motor_lbl.pack(side="left", padx=6)
+        tk.Label(mrow, text="Note (setup + parts):").pack(side="left", padx=(12, 2))
+        self.note_var = tk.StringVar(value=self.args.note)
+        ttk.Entry(mrow, textvariable=self.note_var, width=28).pack(side="left")
         self.root.bind_all("<Escape>", lambda _e: self.stop_motors())
 
         self.banner = tk.Label(self.root, text="NOT RUNNING", font=("Segoe UI", 26, "bold"),
@@ -542,7 +598,7 @@ class App:
         if list(bands) != list(DEFAULT_BANDS):
             raise ValueError(f"Bands must name {list(DEFAULT_BANDS)} in that order.")
         common = dict(location=self.loc_var.get(), bands=bands, min_prominence=float(self.prom_var.get()),
-                      model=self.args.model, out=self.args.out)
+                      model=self.args.model, out=self.args.out, note=self.note_var.get())
         if self.mode_var.get() == "live":
             return SessionConfig(mode="live", ports=tuple(self.ports_var.get().split()), baud=self.args.baud,
                                  **common)
@@ -616,7 +672,7 @@ class App:
             return
         MotorDialog(self, self.args.motor_dry_run)
 
-    def request_motor_run(self, plan: MotorPlan, start_live: bool):
+    def request_motor_run(self, plan: MotorPlan, start_live: bool, finish: bool = True):
         plan.validate()
         if self.motor_running or self.pending_plan is not None:
             raise ValueError("A motor run is already active or waiting. Press STOP first.")
@@ -635,6 +691,7 @@ class App:
             self.motor = MotorController(lambda kind, **kw: self.q.put((kind, kw)),
                                          dry_run=self.args.motor_dry_run, min_battery_pct=self.args.min_battery)
             self.motor.start()
+        self.finish_after = finish
         if alive or not start_live:
             self._dispatch(plan)
             return
@@ -654,56 +711,96 @@ class App:
             # Fresh collection, so this run's verdicts never mix in steps from an earlier spin.
             self.session.reset_flag = True
         self.run = dict(plan=plan, location=self.loc_var.get(), verdicts=[], completed=None,
-                        started=datetime.now())
+                        started=datetime.now(), note=self.note_var.get(), finish=self.finish_after,
+                        battery_start=None, battery_end=None, replay=None, replay_error=None,
+                        folder=self.session.folder if self.session else None,
+                        session_cfg=self.session.cfg if self.session else None)
         self.summary_shown = False
         self.motor.run_plan(plan)
 
-    def _summarize_run(self):
+    def _live_done(self):
+        """Motor stopped and the last verdict is in: stop the detector (saves raw data), then replay."""
+        run = self.run
+        if run is None:
+            return
+        word, counted = judge(run["verdicts"])
+        self._set_banner(f"L{run['plan'].motor} live: {word}  ({len(counted)} counted)   saving raw data and replaying...",
+                         "#616161")
+        self.summary_shown = True
+        if run["finish"] and self.session is not None and self.session.is_alive() and self.session.cfg.mode == "live":
+            self.awaiting_replay = True
+            self.stop()  # the session saves raw data, then posts "done", which starts the replay
+        else:
+            self._final_summary()
+
+    def _start_replay(self):
+        run = self.run
+        folder, cfg = run["folder"], run["session_cfg"]
+
+        def work():
+            try:
+                self.q.put(("replay_result", dict(verdicts=replay_verdicts(folder, arm_of(cfg.location), cfg))))
+            except Exception as e:
+                self.q.put(("replay_result", dict(error=f"{type(e).__name__}: {e}")))
+        self._log_line(f"{datetime.now():%H:%M:%S}  Replaying the saved raw data of this run...")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _final_summary(self):
         run, self.run = self.run, None
         if run is None:
             return
-        plan, v = run["plan"], run["verdicts"]
-        cutoff = v[-1]["cutoff"] if v else self.session.model.cutoff if self.session else float("nan")
-        head = f"MOTOR {plan.motor} ({run['location']})"
-        early = "" if run["completed"] else "  (stopped early)"
-        if not v:
-            got = self.last_status["collected"] if self.last_status else {}
-            short = ", ".join(f"{c} {got.get(c, 0):.0f} s" for c in DEFAULT_BANDS)
-            text, color = f"{head}: NO VERDICT{early}   settled {short} (need 20 each)", "#9e9e9e"
-            detail = "a step never reached 20 s settled: check RPM vs bands, battery, location"
-        else:
-            n_fault = sum(x["verdict"] == "FAULT DETECTED" for x in v)
-            scores = " / ".join(f"{x['score']:.1f}" for x in v)
-            border = any(abs(x["score"] - x["cutoff"]) < 0.15 * x["cutoff"] for x in v)
-            if n_fault == 0:
-                word, color = "SAFE TO FLY", "#2e7d32"
-            elif n_fault == len(v):
-                word, color = "FAULT DETECTED", "#c62828"
-            else:
-                word, color = "MIXED", "#ef6c00"
-            text = (f"{head}: {word}   {n_fault} of {len(v)} verdicts fault   scores {scores} "
-                    f"(cutoff {cutoff:.1f}){'  borderline' if border else ''}{early}")
-            detail = "judge from all verdicts; borderline or mixed means repeat the run"
+        plan = run["plan"]
+        cutoff = self.session.model.cutoff if self.session else float("nan")
+        live_word, live_c = judge(run["verdicts"])
+        rep_word, rep_c = judge(run["replay"]) if run["replay"] is not None else ("not replayed", [])
+        n_warm = len(run["verdicts"]) - len(live_c)
+
+        def scores(vs):
+            return " ".join(f"{v['score']:.1f}" for v in vs) or "-"
+        agree = run["replay"] is None or live_word == rep_word
+        color = {"SAFE TO FLY": "#2e7d32", "FAULT DETECTED": "#c62828"}.get(live_word, "#ef6c00")
+        if not agree:
+            color = "#ef6c00"
+        early = "  (stopped early)" if not run["completed"] else ""
+        text = (f"L{plan.motor}: {live_word}{early}   live {len(live_c)} counted: {scores(live_c)}   |   "
+                f"replay: {rep_word} {scores(rep_c)}" + ("" if agree else "   LIVE AND REPLAY DISAGREE"))
         self._set_banner(text, color)
         self.summary_shown = True
+        detail = (f"{n_warm} warm-up verdicts not counted; cutoff {cutoff:.1f}; "
+                  f"battery {self._bat(run['battery_start'])} -> {self._bat(run['battery_end'])}")
+        if run["replay_error"]:
+            detail += f"; replay failed: {run['replay_error']}"
         level = "fault" if color == "#c62828" else "safe" if color == "#2e7d32" else "warn"
-        msg = f"RUN SUMMARY  {text}  [{detail}]"
-        if self.session is not None and self.session.is_alive():
-            self.session.note(msg, level)
-        else:
-            self._log_line(msg, level)
-        if self.session is not None:
-            path = self.session.folder / "runs.csv"
+        self._log_line(f"{datetime.now():%H:%M:%S}  RUN SUMMARY  {text}  [{detail}]", level)
+        self.motor_lbl.config(fg="#222", text="motor: idle   (pick the next location, then Run motor...)")
+        row = {
+            "started": f"{run['started']:%Y-%m-%d %H:%M:%S}", "location": f"L{plan.motor}", "note": run["note"],
+            "steps": " ".join(f"{s.percent:g}%x{s.seconds:g}s" for s in plan.steps), "pause_s": plan.pause_s,
+            "completed": int(bool(run["completed"])), "dry_run": int(self.args.motor_dry_run),
+            "battery_start": self._bat(run["battery_start"]), "battery_end": self._bat(run["battery_end"]),
+            "live_result": live_word, "live_counted_scores": scores(live_c),
+            "live_counted_fault": sum(v["verdict"] == "FAULT DETECTED" for v in live_c),
+            "live_warmup_scores": scores([v for v in run["verdicts"] if not v.get("counted")]),
+            "replay_result": rep_word, "replay_counted_scores": scores(rep_c),
+            "live_replay_agree": int(agree), "cutoff": f"{cutoff:.2f}",
+            "log_folder": str(run["folder"] or ""),
+        }
+        paths = [Path(self.args.out) / f"live_runs_{run['started']:%Y-%m-%d}.csv"]
+        if run["folder"] is not None:
+            paths.append(Path(run["folder"]) / "runs.csv")
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
             new = not path.exists()
             with open(path, "a", newline="") as f:
-                w = csv.writer(f)
+                w = csv.DictWriter(f, fieldnames=list(row))
                 if new:
-                    w.writerow(["started", "location", "motor", "steps", "completed", "verdicts", "fault_verdicts",
-                                "scores", "cutoff", "summary"])
-                w.writerow([f"{run['started']:%Y-%m-%d %H:%M:%S}", run["location"], plan.motor,
-                            " ".join(f"{s.percent:g}%x{s.seconds:g}s" for s in plan.steps), int(bool(run["completed"])),
-                            len(v), sum(x["verdict"] == "FAULT DETECTED" for x in v),
-                            " ".join(f"{x['score']:.2f}" for x in v), f"{cutoff:.2f}", text])
+                    w.writeheader()
+                w.writerow(row)
+        self._log_line(f"Results table for today: {paths[0]}")
+
+    @staticmethod
+    def _bat(b) -> str:
+        return "?" if not b else f"{b['volts']} V {b['pct']}%"
 
     def _motor_note(self, text: str, level: str):
         if self.session is not None and self.session.is_alive():
@@ -720,6 +817,8 @@ class App:
                     self.motor_marks[-1]["t1"] = t_eng
                 self.motor_marks.append(dict(t0=t_eng, t1=None, percent=kw["percent"], motor=kw["motor"]))
             b = kw.get("battery")
+            if self.run is not None and b and self.run["battery_start"] is None:
+                self.run["battery_start"] = b
             bat = "battery ?" if not b else f"battery {b['pct']}% {b['volts']} V"
             self.motor_lbl.config(fg="#c62828", text=(
                 f"{'DRY RUN ' if self.args.motor_dry_run else ''}MOTOR {kw['motor']} RUNNING  step {kw['step']}/"
@@ -729,11 +828,17 @@ class App:
                 self.motor_marks[-1]["t1"] = t_eng
             if self.run is not None:
                 self.run["completed"] = kw.get("completed", False)
+                self.run["battery_end"] = kw.get("battery")
                 self.motor_lbl.config(fg="#b26a00", text="motor stopped: waiting for the last verdict...")
-                self.root.after(SUMMARY_DELAY_MS, self._summarize_run)
+                self.root.after(SUMMARY_DELAY_MS, self._live_done)
+        elif state == "paused":
+            self.motor_lbl.config(fg="#b26a00", text=(
+                f"{'DRY RUN ' if self.args.motor_dry_run else ''}MOTOR {kw['motor']} STOPPED {kw['seconds']:g} s "
+                f"between steps ({kw['step']}/{kw['n_steps']} done)"))
         elif state == "idle":
             self.motor_running = False
-            self.motor_lbl.config(fg="#222", text="motor: idle")
+            if self.run is None:
+                self.motor_lbl.config(fg="#222", text="motor: idle")
         elif state == "connecting":
             self.motor_lbl.config(fg="#b26a00", text="motor: connecting to CubePilot...")
         self.dirty = True
@@ -786,12 +891,14 @@ class App:
             fault = e["verdict"] == "FAULT DETECTED"
             margin = e["score"] - e["cutoff"]
             border = abs(margin) < 0.15 * e["cutoff"]
-            text = f"{e['verdict']}   score {e['score']:.1f} / cutoff {e['cutoff']:.1f}"
+            text = (f"{e['verdict']}   score {e['score']:.1f} / cutoff {e['cutoff']:.1f}   "
+                    + ("COUNTS" if e.get("counted") else "warm-up, not counted"))
             if border:
                 text += "   (borderline)"
             if kw["filled"]:
                 text += f"   ({len(kw['filled'])} features missing: unreliable)"
-            self._set_banner(text, "#c62828" if fault else "#2e7d32")
+            self._set_banner(text, ("#c62828" if fault else "#2e7d32") if e.get("counted") else
+                             ("#e57373" if fault else "#81c784"))
             self.dirty = True
         elif kind == "reset":
             self.last_verdict = None
@@ -801,6 +908,13 @@ class App:
             self._motor_event(kw)
         elif kind == "motor_log":
             self._motor_note(kw["text"], kw["level"])
+        elif kind == "saving":
+            self.motor_lbl.config(fg="#b26a00", text="saving raw data... keep the window open")
+        elif kind == "replay_result":
+            if self.run is not None:
+                self.run["replay"] = kw.get("verdicts")
+                self.run["replay_error"] = kw.get("error")
+                self._final_summary()
         elif kind == "listening":
             if self.pending_plan is not None:
                 self._dispatch(self.pending_plan)
@@ -814,7 +928,14 @@ class App:
             self.start_btn.config(state="normal")
             self.stop_btn.config(state="disabled")
             self._log_line(f"Session ended. Logs: {kw['folder']}")
-            if self.last_verdict is None:
+            if self.awaiting_replay and self.run is not None:
+                self.awaiting_replay = False
+                if self.session is not None and self.session.raw_saved:
+                    self._start_replay()
+                else:
+                    self.run["replay_error"] = "no raw data saved"
+                    self._final_summary()
+            elif self.last_verdict is None and not self.summary_shown:
                 self._set_banner("ENDED WITHOUT A VERDICT (a step never reached 20 s settled)", "#9e9e9e")
             if self.args.screenshot:
                 self.root.after(800, self._auto_screenshot)
@@ -988,10 +1109,15 @@ class App:
     def _plot_scores(self):
         a = self.ax["score"]
         a.clear()
-        a.set_title("Score history (dots = 3 windows, line = median)", fontsize=9)
+        a.set_title("Score history (big filled = counts, hollow = warm-up; small dots = 3 windows)", fontsize=9)
         if self.verdicts:
             t = [v["t"] for v in self.verdicts]
-            a.plot(t, [v["score"] for v in self.verdicts], "-o", ms=4, color="#333")
+            a.plot(t, [v["score"] for v in self.verdicts], "-", color="#333", lw=1)
+            for v in self.verdicts:
+                counted = v.get("counted")
+                a.scatter([v["t"]], [v["score"]], s=40 if counted else 22, zorder=3,
+                          color=("#c62828" if v["score"] > v["cutoff"] else "#2e7d32") if counted else "none",
+                          edgecolors="#333")
             for v in self.verdicts:
                 a.scatter([v["t"]] * 3, v["window_scores"], s=8, color="#888")
             cut = self.verdicts[-1]["cutoff"]
@@ -1074,8 +1200,8 @@ class App:
 
 
 class MotorDialog:
-    """Pick motor and throttle steps. RPM cannot be commanded (PX4 motor test is open-loop throttle);
-    the expected RPM is shown and the detector measures the real one."""
+    """One location, one click: motor, throttle steps and holds (defaults = motor_hold.py). RPM cannot be
+    commanded (PX4 motor test is open-loop throttle); the detector measures the real one."""
 
     def __init__(self, app: App, dry_run: bool):
         self.app = app
@@ -1085,21 +1211,24 @@ class MotorDialog:
         w.grab_set()
         pad = dict(padx=6, pady=3)
         warn = ("DRY RUN: nothing is sent to the CubePilot." if dry_run else
-                "PROPS ON. The motor spins as soon as you press Run. Esc or STOP MOTORS stops it.")
+                "PROPS ON. The motor spins once you type START and press Run. Esc or STOP MOTORS stops it.")
         tk.Label(w, text=warn, fg="white", bg="#2e7d32" if dry_run else "#c62828",
                  font=("Segoe UI", 11, "bold"), padx=8, pady=6).grid(row=0, column=0, columnspan=6, sticky="ew")
 
-        tk.Label(w, text="Motor (= arm = location)").grid(row=1, column=0, sticky="w", **pad)
+        tk.Label(w, text="Location / motor").grid(row=1, column=0, columnspan=2, sticky="w", **pad)
         loc = app.loc_var.get()
         self.motor_var = tk.StringVar(value=loc[1:] if loc[1:] in "1234" else "1")
-        ttk.Combobox(w, textvariable=self.motor_var, values=["1", "2", "3", "4"], width=4,
-                     state="readonly").grid(row=1, column=1, sticky="w", **pad)
+        box = ttk.Combobox(w, textvariable=self.motor_var, values=["1", "2", "3", "4"], width=4, state="readonly")
+        box.grid(row=1, column=2, sticky="w", **pad)
+        box.bind("<<ComboboxSelected>>", lambda _e: self._update())
+        tk.Label(w, text="Note (setup + parts)").grid(row=1, column=3, sticky="e", **pad)
+        ttk.Entry(w, textvariable=app.note_var, width=26).grid(row=1, column=4, columnspan=2, sticky="w", **pad)
 
         for col, head in enumerate(["Use", "Step", "Throttle %", "Seconds", "Expected RPM (r2 rig)"]):
             tk.Label(w, text=head, font=("Segoe UI", 9, "bold")).grid(row=2, column=col, sticky="w", **pad)
         self.rows = []
-        for i, (cond, (pct, rpm)) in enumerate(PRESETS.items()):
-            use, p, s = tk.BooleanVar(value=True), tk.StringVar(value=f"{pct:g}"), tk.StringVar(value=f"{DEFAULT_STEP_S:g}")
+        for i, (cond, (pct, rpm, secs)) in enumerate(PRESETS.items()):
+            use, p, s = tk.BooleanVar(value=True), tk.StringVar(value=f"{pct:g}"), tk.StringVar(value=f"{secs:g}")
             r = 3 + i
             ttk.Checkbutton(w, variable=use, command=self._update).grid(row=r, column=0, **pad)
             tk.Label(w, text=cond, fg=COND_COLORS[cond], font=("Segoe UI", 10, "bold")).grid(row=r, column=1, **pad)
@@ -1109,50 +1238,62 @@ class MotorDialog:
             for var in (p, s):
                 var.trace_add("write", lambda *_: self._update())
             self.rows.append((use, p, s))
+        tk.Label(w, text="Motor stopped between steps (s)").grid(row=6, column=0, columnspan=3, sticky="w", **pad)
+        self.pause_var = tk.StringVar(value=f"{DEFAULT_PAUSE_S:g}")
+        ttk.Entry(w, textvariable=self.pause_var, width=7).grid(row=6, column=3, **pad)
+        self.pause_var.trace_add("write", lambda *_: self._update())
 
         tk.Label(w, justify="left", fg="#555", text=(
-            f"RPM can't be set directly: the motor test sends throttle %. Watch the measured RPM in the window.\n"
-            f"Limits: {MAX_PERCENT:g}% throttle, {MAX_STEP_S:g} s per step. Steps run back to back without stopping.\n"
-            f"The model needs 20 s settled per step; the first 3-4 s of each step are dropped while it settles.\n"
-            f"50 s per step gives about 3 verdicts; 30 s gives about 1. A summary shows when the run ends.")
-                 ).grid(row=6, column=0, columnspan=6, sticky="w", **pad)
+            "Defaults = motor_hold.py: C1 60 s, C2 60 s, C3 90 s, 5 s stopped between steps (about 3 min 40 s).\n"
+            f"Verdicts start about 23 s into C3. Only verdicts once every step has {COUNT_AFTER_S:.0f} s settled count\n"
+            f"(about 53, 63, 73, 83 s into C3); earlier ones are shown as warm-up. Limits: {MAX_PERCENT:g}% throttle, "
+            f"{MAX_STEP_S:g} s per step.")
+                 ).grid(row=7, column=0, columnspan=6, sticky="w", **pad)
 
         self.live_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(w, text="Start the Live detector first (if not running) and wait for both boards",
-                        variable=self.live_var).grid(row=7, column=0, columnspan=6, sticky="w", **pad)
-        self.ok_var = tk.BooleanVar(value=dry_run)
-        ttk.Checkbutton(w, text="Props clear, people away, battery strapped, I'm ready to press STOP",
-                        variable=self.ok_var, command=self._update).grid(row=8, column=0, columnspan=6,
-                                                                       sticky="w", **pad)
+        ttk.Checkbutton(w, text="Start the Live detector on this location first and wait for both boards",
+                        variable=self.live_var).grid(row=8, column=0, columnspan=6, sticky="w", **pad)
+        self.finish_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(w, text="When the motor is done: stop the detector, save the raw data, replay it, show the summary",
+                        variable=self.finish_var).grid(row=9, column=0, columnspan=6, sticky="w", **pad)
+        tk.Label(w, text="Props clear, people away, cutoff in reach. Type START:" if not dry_run else
+                 "Dry run. Type START:").grid(row=10, column=0, columnspan=4, sticky="w", **pad)
+        self.start_var = tk.StringVar()
+        start_entry = ttk.Entry(w, textvariable=self.start_var, width=10)
+        start_entry.grid(row=10, column=4, sticky="w", **pad)
+        self.start_var.trace_add("write", lambda *_: self._update())
         self.summary = tk.Label(w, font=("Consolas", 10), anchor="w")
-        self.summary.grid(row=9, column=0, columnspan=6, sticky="w", **pad)
+        self.summary.grid(row=11, column=0, columnspan=6, sticky="w", **pad)
         btns = tk.Frame(w)
-        btns.grid(row=10, column=0, columnspan=6, sticky="e", **pad)
+        btns.grid(row=12, column=0, columnspan=6, sticky="e", **pad)
         self.run_btn = tk.Button(btns, text="Run", width=10, font=("Segoe UI", 11, "bold"), bg="#ff9800",
                                  command=self._run)
         self.run_btn.pack(side="left", padx=4)
         tk.Button(btns, text="Cancel", width=10, command=w.destroy).pack(side="left")
         w.bind("<Escape>", lambda _e: (app.stop_motors(), w.destroy()))
+        start_entry.focus_set()
         self._update()
 
     def _plan(self) -> MotorPlan:
         steps = tuple(Step(float(p.get()), float(s.get())) for use, p, s in self.rows if use.get())
-        return MotorPlan(motor=int(self.motor_var.get()), steps=steps)
+        return MotorPlan(motor=int(self.motor_var.get()), steps=steps, pause_s=float(self.pause_var.get()))
 
     def _update(self):
         try:
             plan = self._plan()
             plan.validate()
-            text, ok = f"motor {plan.motor}: " + " -> ".join(f"{s.percent:g}% {s.seconds:g}s" for s in plan.steps) \
-                + f"   total {plan.total_s:.0f} s", True
+            text, ok = f"L{plan.motor}: " + " -> ".join(f"{s.percent:g}% {s.seconds:g}s" for s in plan.steps)                 + f"   total {plan.total_s / 60:.1f} min", True
         except ValueError as e:
             text, ok = f"not valid: {e}", False
         self.summary.config(text=text, fg="#222" if ok else "#c62828")
-        self.run_btn.config(state="normal" if ok and self.ok_var.get() else "disabled")
+        typed = self.start_var.get().strip().upper() == "START"
+        self.run_btn.config(state="normal" if ok and typed else "disabled")
 
     def _run(self):
+        if self.start_var.get().strip().upper() != "START":
+            return
         try:
-            self.app.request_motor_run(self._plan(), self.live_var.get())
+            self.app.request_motor_run(self._plan(), self.live_var.get(), self.finish_var.get())
         except ValueError as e:
             self.summary.config(text=str(e), fg="#c62828")
             return
@@ -1184,6 +1325,7 @@ def main():
     ap.add_argument("--close-after-screenshot", action="store_true")
     ap.add_argument("--motor-dry-run", action="store_true",
                     help="Run motor button goes through the whole flow but sends nothing to the CubePilot")
+    ap.add_argument("--note", default="", help="setup and parts, stored in meta.json and the results table")
     ap.add_argument("--min-battery", type=float, default=DEFAULT_MIN_BATTERY_PCT,
                     help="refuse / stop a motor run at or below this battery percent")
     args = ap.parse_args()
