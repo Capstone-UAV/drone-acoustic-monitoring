@@ -24,13 +24,15 @@ vibration are from healthy. Details are in `README.md` in this folder.
 - Offline, scores are high in the first ~30 s after a motor starts. Hold each throttle step **60 s**, not
   25 s, so the later verdicts use data after that warm-up. Do not judge from the first verdict.
 - `plan_runner.py` opens the same ESP32 ports, so it cannot run while `live_detect.py` listens. During live
-  tests the motor is spun another way (QGroundControl motor test or a script that does not open COM9/COM10).
-- The day plan for live tests is a Claude Doc ("Live Test Day Plan") owned by Abhishek; ask him for it.
+  tests the motor is spun with `python/software_integration/motor_hold.py`, which talks only to the
+  CubePilot (C1 25% 60 s, C2 35% 60 s, C3 55% 90 s, battery read before and after).
+- The checklist for a test day is `LIVE_TEST_<date>.md` in the repo root; the full plan is a Claude Doc
+  ("Live Test Day Plan") owned by Abhishek.
 
 ## Safety rules (do not break these)
 
 1. `live_detect.py` and `validate_replay.py` only read data. They never move a motor. Running them is safe.
-2. `python/software_integration/plan_runner.py` and `motor_test_runnerF.py` spin motors **with props on**.
+2. `python/software_integration/plan_runner.py`, `motor_test_runnerF.py` and `motor_hold.py` spin motors **with props on**.
    Never run them yourself. Only a human at the rig starts the motors. If asked to, use `--dry-run`
    only, or tell the human to run the command themselves.
 3. Never change, move or delete recorded data (`recordings/`, the `DATA/` folder).
@@ -77,9 +79,11 @@ and report it.
    Fewer lines on screen: `--quiet` (verdicts only).
    Add a note with the hardware and battery voltage, it is stored in `meta.json`:
    `--note "S6 L4 MH4+PH4, battery 16.6 V"`.
-4. Tell the human to spin that motor and hold **C1, C2 and C3 for 60 s each**, in order C1, C2, C3.
-   (plan_runner throttles: C1 25%, C2 35%, C3 55%.) 25 s per step is the minimum for a verdict, but the
-   first ~30 s after a start score high, so 60 s holds give verdicts from settled data.
+4. Tell the human to spin that motor from a second terminal with
+   `python python/software_integration/motor_hold.py --location L1` (they type START). It holds
+   **C1 60 s, C2 60 s, C3 90 s**, in that order.
+   (Throttles C1 25%, C2 35%, C3 55%.) 25 s per step is the minimum for a verdict, but the first ~30 s
+   after a start score high, so only verdicts after C3 has run 50 s count.
 5. Watch the status lines:
    - `RPM` should read roughly C1 ~5000, C2 ~5750, C3 ~7450, and the step name should match.
    - `settled` means that second of data is being kept.
