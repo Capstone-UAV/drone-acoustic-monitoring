@@ -52,7 +52,7 @@ def verdict(levels: dict[int, np.ndarray], quiet: np.ndarray) -> str:
     arms = list(levels)
     judges = [m for m in range(4) if m + 1 not in arms] or list(range(4))
     db = {arm: float(np.mean(20 * np.log10(levels[arm][judges]))) for arm in arms}
-    print(f"\nRoom noise: " + ", ".join(f"mic{m + 1} {quiet[m]:.0f}" for m in range(len(quiet))))
+    print("\nRoom noise: " + ", ".join(f"mic{m + 1} {quiet[m]:.0f}" for m in range(len(quiet))))
     print(f"Judged by mic(s) {[m + 1 for m in judges]}:")
     for arm in arms:
         heard = ", ".join(f"mic{m + 1} {levels[arm][m]:.0f}" for m in judges)

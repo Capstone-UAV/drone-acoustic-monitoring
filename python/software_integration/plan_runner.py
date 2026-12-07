@@ -23,7 +23,8 @@ UAV secured in a test stand, everyone clear of the motors, and a physical
 emergency cutoff within reach. Motor numbering/direction must be verified
 before live testing.
 
-Install:  pip install -r requirements.txt
+Install:  uv run --with openpyxl --with pymavlink --with pyserial --with numpy --with matplotlib python plan_runner.py
+          (or pip install -r requirements.txt)
 Run:      python plan_runner.py
           python plan_runner.py --dry-run              (no CubePilot, exercises capture/save timing)
           python plan_runner.py --esp-ports COM3 COM6

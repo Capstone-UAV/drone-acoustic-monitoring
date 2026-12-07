@@ -4,10 +4,12 @@ Python software for controlling the UAV motors through a CubePilot running PX4, 
 
 ## Files
 - `plan_runner.py`: automated data collection driven by `test_plan_updated.xlsx`. For each physical mount (Setup + Location) it pauses so you can install the motor/prop for that row, then runs C1 → C2 → C3 back to back while recording both ESP32 boards, saves one folder per plan row, and tracks finished runs in `recordings/progress.json` so you can stop and resume (e.g. between battery swaps).
-- `test_plan_updated.xlsx`: the plan `plan_runner.py` reads (48 runs over 4 setups). Same as `test_plan.xlsx` plus the location → motor/sensor mapping, the final sensor placements, and finalized conditions C1–C3.
-- `test_plan.xlsx`: the original plan, kept unchanged for reference.
+- `plan_runner_gui.py`: the same plan runner in a window (status, battery, Approve / swap prompts).
+- `test_plan_updated.xlsx`: the plan `plan_runner.py` reads (Setups 1–7, 84 runs). Same rows as the shared test-plan workbook, with the corrected Setup 1 locations, the location → motor/sensor mapping and conditions C1–C3.
 - `motor_test_runnerF.py`: interactive CLI to run one motor, selected motors, or all four separately (C1–C4). Good for quick checks such as confirming motor numbering.
 - `telemetry_check.py`: reads CubePilot telemetry, including IMU acceleration.
+- `check_air_direction.py`: after changing motors, spins each arm alone and flags one whose airflow looks reversed.
+- `compare_arms.py`: spins arms one at a time and compares how loud they are.
 - `requirements.txt`: Python dependencies.
 
 ## Before you start

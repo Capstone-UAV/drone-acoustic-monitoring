@@ -96,8 +96,6 @@ uv run --with pyserial --with numpy --with matplotlib python python/mic_test.py 
 
 Both find their board on their own, or take `--port COM10` / `--port COM9`. Tilt an arm (accelerometer) or clap near it (mic) and check that the matching plot moves. Tapping shakes the whole frame, so several plots move; tilting one sensor is the cleaner test.
 
-`python/legacy/mic_viewer.py` is the earlier mic-only viewer. It only understands the old packet format without CRC, so it does not work with the current sketches.
-
 ## Automated data collection (test plan)
 
 `python/software_integration/plan_runner.py` runs the whole recording plan in `python/software_integration/test_plan_updated.xlsx`: it spins each motor through the CubePilot and records both ESP32 boards, one file per plan row. See [python/software_integration/README.md](python/software_integration/README.md) for the full instructions.
