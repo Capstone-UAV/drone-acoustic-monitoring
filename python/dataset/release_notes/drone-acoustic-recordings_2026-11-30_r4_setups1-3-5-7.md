@@ -200,5 +200,3 @@ With `sha256sum` (Git Bash, Linux, macOS), from the release's top folder:
 ```
 sha256sum -c SHA256SUMS.txt
 ```
-
-The ZIP's own checksum is in the separate `.zip.sha256` file shipped next to it.
