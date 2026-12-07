@@ -28,10 +28,16 @@ Run:      python plan_runner.py
           python plan_runner.py --dry-run              (no CubePilot, exercises capture/save timing)
           python plan_runner.py --esp-ports COM3 COM6
           python plan_runner.py --redo                  (ignore progress.json, rerun everything)
+          python plan_runner.py --session s2 --auto-setup 1
+                (record the plan again into recordings/sessions/s2/; the original recordings
+                 are never touched, and each run uses its original run's duration)
+
+Existing run folders in recordings/ are never deleted unless --allow-replace is given.
 """
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -62,6 +68,7 @@ CUBEPILOT_VID = 0x2DAE
 # Fixed to the repo root, not the current directory, so progress.json is
 # found again no matter where the script is started from.
 DEFAULT_OUT = os.path.join(os.path.dirname(os.path.dirname(HERE)), "recordings")
+SESSIONS_DIR = os.path.join(DEFAULT_OUT, "sessions")
 
 # ---------------------------------------------------------------------------
 # EDIT THESE to match your frame wiring and finalized throttle values.
@@ -87,6 +94,7 @@ THROTTLE_CONDITIONS = {
 STOP = threading.Event()
 swap_battery = None  # called with the reason; True once a new battery is in
 REDO_IDS = set()  # finished File IDs to record again, replacing the old folder
+RUN_SECONDS = {}  # File ID -> hold seconds; in --session mode, the original run's duration
 
 
 class LowBattery(Exception):
@@ -180,6 +188,34 @@ def group_mounts(runs):
 # =========================================================
 # PROGRESS TRACKING (survives across script runs)
 # =========================================================
+def run_setting(r):
+    """(throttle percent, hold seconds) for one plan row."""
+    percent, seconds = THROTTLE_CONDITIONS[r["Condition"]]
+    return percent, RUN_SECONDS.get(r["File ID"], seconds)
+
+
+def same_path(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def original_durations(progress):
+    """File ID -> duration_s of the runs already in recordings/, read from their meta.json."""
+    out = {}
+    for file_id, entry in progress.items():
+        meta_path = os.path.join(entry.get("folder", ""), "meta.json")
+        if entry.get("status") == "done" and os.path.isfile(meta_path):
+            with open(meta_path, encoding="utf-8") as fh:
+                seconds = json.load(fh).get("duration_s")
+            if isinstance(seconds, (int, float)) and seconds > 0:
+                out[file_id] = seconds
+    return out
+
+
+def run_folder(out, setup_name, r):
+    return os.path.join(out, "_".join(setup_name.split()[:2]),
+                        f"{r['File ID']}_{dv.safe_name(r['Physical Run ID'])}")
+
+
 def load_progress(path):
     if os.path.exists(path):
         with open(path) as fh:
@@ -427,13 +463,36 @@ def main():
     ap.add_argument("--redo", action="store_true", help="ignore progress.json and rerun everything")
     ap.add_argument("--redo-ids", nargs="*", default=[], metavar="ID",
                      help="finished File IDs to record again; the old folder is replaced once the new run saves")
+    ap.add_argument("--duration", type=float, metavar="SECONDS",
+                     help="seconds per condition for this launch (default: THROTTLE_CONDITIONS)")
     ap.add_argument("--min-battery", type=int, default=MIN_BATTERY_PCT, metavar="PCT",
                      help=f"battery limit in percent (default {MIN_BATTERY_PCT}); a higher value tests the self-stop")
+    ap.add_argument("--session", metavar="NAME",
+                     help="record into recordings/sessions/NAME (a new session of the same plan); "
+                          "each run uses its original run's duration unless --duration is given")
+    ap.add_argument("--allow-replace", action="store_true",
+                     help="allow --redo/--redo-ids to delete run folders in the main recordings/ folder")
     ap.add_argument("--auto-setup", type=int, metavar="N",
                      help="run only setup N without APPROVE prompts, then stop (hardware must already be installed)")
     args = ap.parse_args()
     MIN_BATTERY_PCT = args.min_battery
     REDO_IDS.update(args.redo_ids)
+    main_progress = load_progress(os.path.join(DEFAULT_OUT, "progress.json"))
+    if args.session:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", args.session) or args.session == "original":
+            raise SystemExit("--session: use letters, digits, _ or - (and not 'original').")
+        if not same_path(args.out, DEFAULT_OUT):
+            raise SystemExit("--session picks its own folder (recordings/sessions/NAME); don't combine it with --out.")
+        args.out = os.path.join(SESSIONS_DIR, args.session)
+        os.makedirs(args.out, exist_ok=True)
+        if args.duration is None:
+            RUN_SECONDS.update(original_durations(main_progress))
+        print(f"Session {args.session}: saving to {args.out}. The original recordings are not touched.")
+    if args.duration is not None:
+        if args.duration <= 0:
+            raise SystemExit("--duration must be positive.")
+        for condition, (percent, _) in THROTTLE_CONDITIONS.items():
+            THROTTLE_CONDITIONS[condition] = (percent, args.duration)
 
     # ---- Load plan + progress ----
     runs = load_plan(args.plan, args.sheet)
@@ -452,6 +511,9 @@ def main():
 
     progress_path = os.path.join(args.out, "progress.json")
     progress = {} if args.redo else load_progress(progress_path)
+    # A new session starts with no battery history; borrow the original session's for the drain estimate.
+    def drain_history():
+        return {**main_progress, **progress} if args.session else progress
 
     total = len(runs)
     done = sum(1 for r in runs if progress.get(r["File ID"], {}).get("status") == "done")
@@ -475,10 +537,10 @@ def main():
         cube = CubePilot()
         cube.connect()
         battery = cube.read_battery()
-        drain, drain_source = drain_pct_per_min(progress)
+        drain, drain_source = drain_pct_per_min(drain_history())
         print(f"Battery: {battery}. Drain {drain:.2f} %/min ({drain_source}).")
         if args.auto_setup is not None:
-            pending_min = sum(THROTTLE_CONDITIONS[r["Condition"]][1] for r in runs
+            pending_min = sum(run_setting(r)[1] for r in runs
                               if progress.get(r["File ID"], {}).get("status") != "done") / 60
             problem = battery_problem(battery, pending_min, drain)
             if problem and swap_battery:
@@ -507,6 +569,20 @@ def main():
             cube.close()
         return
 
+    # Never delete a run in the main recordings/ folder by accident (redo, or progress.json lost).
+    if same_path(args.out, DEFAULT_OUT) and not args.allow_replace:
+        would_replace = [r["File ID"] for (setup_name, _), mount_runs in mounts for r in mount_runs
+                         if (progress.get(r["File ID"], {}).get("status") != "done" or r["File ID"] in REDO_IDS)
+                         and os.path.isdir(run_folder(args.out, setup_name, r))]
+        if would_replace:
+            for r in readers.values():
+                r.stop_flag = True
+            if cube:
+                cube.close()
+            raise SystemExit(f"Refusing to overwrite recordings in {args.out}: {', '.join(would_replace)}. "
+                             f"To record them again, use --session NAME (keeps the originals). "
+                             f"To really replace them, add --allow-replace.")
+
     battery_stop = False
 
     try:
@@ -523,7 +599,7 @@ def main():
             print("======================================")
             print("Pending runs this mount:")
             for r in pending:
-                percent, duration = THROTTLE_CONDITIONS[r["Condition"]]
+                percent, duration = run_setting(r)
                 print(f"  {r['File ID']}  {r['Condition']} ({percent}% / {duration}s)  "
                       f"[{r['Physical Run ID']}]")
 
@@ -541,7 +617,7 @@ def main():
 
             motor_channel = LOCATION_TO_MOTOR[location]
             for i, r in enumerate(pending):
-                percent, duration = THROTTLE_CONDITIONS[r["Condition"]]
+                percent, duration = run_setting(r)
                 print(f"\n--- {r['File ID']} ({r['Condition']}): motor {motor_channel} "
                       f"@ {percent}% for {duration}s ---")
 
@@ -549,7 +625,7 @@ def main():
                     battery = None
                     if cube:
                         battery = cube.read_battery()
-                        drain, drain_source = drain_pct_per_min(progress, condition_of, r["Condition"])
+                        drain, drain_source = drain_pct_per_min(drain_history(), condition_of, r["Condition"])
                         print(f"Battery: {battery}. Drain {drain:.2f} %/min ({drain_source}).")
                         problem = battery_problem(battery, duration / 60, drain)
                         while problem and swap_battery and swap_battery(problem):
@@ -587,8 +663,7 @@ def main():
 
                 # Stop recording first: the battery read below takes a few seconds with the motor off.
                 results = {bid: reader.stop_rec() for bid, reader in readers.items()}
-                folder = os.path.join(args.out, "_".join(setup_name.split()[:2]),
-                                      f"{r['File ID']}_{dv.safe_name(r['Physical Run ID'])}")
+                folder = run_folder(args.out, setup_name, r)
                 # A redo lands on the same path: keep the old run until the new one has saved.
                 save_to = folder + "_new" if os.path.isdir(folder) else folder
                 extra_meta = {k: v for k, v in r.items()}
@@ -596,6 +671,8 @@ def main():
                 extra_meta["throttle_percent"] = percent
                 extra_meta["duration_s"] = duration
                 extra_meta["dry_run"] = args.dry_run
+                if args.session:
+                    extra_meta["session"] = args.session
                 battery_end = cube.read_battery() if cube else None
                 extra_meta["battery_start"] = battery
                 extra_meta["battery_end"] = battery_end

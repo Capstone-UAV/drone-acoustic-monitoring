@@ -27,8 +27,10 @@ sensor offset drop out). 0 means still, bigger means more vibration.
 Exported files keep the raw X, Y, Z columns plus an accelN_vib column.
 
 Nothing is saved automatically. Files go into ./recordings/<date_time>/,
-created on the first save. Every file uses the same session clock (time_s),
-so mic and accelerometer data line up.
+created on the first save. Every file uses the same host session timeline
+(time_s), but each board's offset on it is only estimated from the host
+receipt time of its first packet, and lost packets are not filled. So mic and
+accelerometer data line up only approximately; the true offset is unmeasured.
 """
 from __future__ import annotations
 

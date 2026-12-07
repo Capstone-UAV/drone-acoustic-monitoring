@@ -83,7 +83,7 @@ Plug in both boards and close the Arduino Serial Monitor first. The script uses 
 - **Save image** / **Export window**: PNG or CSV of what is on screen
 - **Status line** (top): measured rate per board, `gaps A/B` and `bad C`. A = blocks missing from the sequence (lost on USB or rejected), B = times the ESP32 timestamps jumped, C = blocks rejected by the CRC check. All should stay at 0; a rising `bad` count means the USB link is dropping or corrupting bytes (cable, port, hub, or noise near the motor wires). A board running more than 2% off its expected rate shows `(SLOW, expected …)`.
 
-Mic and accelerometer files share the same `time_s` clock, so they line up.
+Mic and accelerometer files share the same `time_s` host timeline, but the two boards have independent clocks and no shared trigger. So `time_s` only lines them up approximately. Each board's offset is estimated once per session from the laptop's receipt time of its first packet, and samples after a lost packet are joined with no gap. The true offset between boards has not been measured. See [python/dataset/timing_validation_procedure.md](python/dataset/timing_validation_procedure.md).
 
 ## Quick sensor tests
 
@@ -103,3 +103,5 @@ Both find their board on their own, or take `--port COM10` / `--port COM9`. Tilt
 `python/software_integration/plan_runner.py` runs the whole recording plan in `python/software_integration/test_plan_updated.xlsx`: it spins each motor through the CubePilot and records both ESP32 boards, one file per plan row. See [python/software_integration/README.md](python/software_integration/README.md) for the full instructions.
 
 Recordings land in `recordings/`, which is git-ignored: a 3-minute run is about 65 MB of CSV, about 3 GB for the full plan, so keep them on a shared drive instead.
+
+`recordings/manifest.csv` lists every run with the arm that ran and its mic/accel columns. `python/dataset/validate_recordings.py` checks the recordings against their metadata, `progress.json` and the plan. See [python/dataset/README.md](python/dataset/README.md).

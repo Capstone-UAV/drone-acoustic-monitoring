@@ -27,6 +27,7 @@ uv run --with openpyxl --with pymavlink --with pyserial --with numpy --with matp
 3. For each mount it prints the setup, location, motor, prop and the pending File IDs. Install that hardware, then type `APPROVE` (`S` skips the mount, `Q` quits).
 4. Each condition runs for 3 minutes, with 5 s between conditions. The motor is held at the plan's throttle and both boards record the whole time.
 5. To resume later, run the same command: finished File IDs are skipped. `--redo` ignores progress and starts over.
+   Runs already saved in `recordings/` are never overwritten unless you add `--allow-replace`.
 
 ### Window version
 `plan_runner_gui.py` runs the same plan in a window, with the same options. It shows the log, live battery %, the current run and overall progress, and has START/APPROVE buttons plus a Stop button:
@@ -37,12 +38,15 @@ uv run --with openpyxl --with pymavlink --with pyserial --with numpy --with matp
 
 The whole window turns red when the battery needs swapping: before a run that's predicted to go below 50%, or during a run if the live reading stays at or below 50% for about 4 s (the motor stops and that run isn't saved). Unplug the battery, plug in a new one, wait for the ESC beeps, and click Approve; it re-reads the battery and carries on, repeating a run that was cut short. In the window, `--auto-setup` starts even if the battery might not last the whole setup, since it can swap partway.
 
-To record finished runs again, click **Redo runs...** at the START prompt and tick them (or pass `--redo-ids HTrain010 HTrain016`). A run's old folder is deleted only after the new one saves. With `--auto-setup N`, only that setup's runs are listed.
+To replace a bad run, click **Redo runs...** at the START prompt and tick it (or pass `--redo-ids HTrain010 HTrain016`), and add `--allow-replace`: without it the runner refuses, because the old folder is deleted once the new one saves. With `--auto-setup N`, only that setup's runs are listed.
+
+To collect **more data of setups already recorded**, use a new session instead (next section). It keeps the originals.
 
 To test the self-stop without draining a battery, set a limit just under the current reading, e.g. `--min-battery 95`.
 
 Options:
 - `--auto-setup 2`: runs only that setup without `APPROVE` prompts, then stops. Type `START` once. Install all four mounts first and keep someone watching with the physical cutoff in reach.
+- `--duration 90`: seconds per condition for this launch, e.g. the shorter fault-hardware runs. The value used is saved in each run's `meta.json`.
 - `--dry-run`: no CubePilot and no motors, only exercises recording and saving.
 - `--esp-ports COM10 COM11`: pick the ESP32 ports instead of auto-detecting them.
 - `--formats CSV NPZ`: also save a compact `data.npz` (~16 MB per run instead of ~65 MB CSV).
@@ -68,7 +72,7 @@ Location N is arm N: it runs PX4 motor N and uses mic N / accel N. Motors 1/2 an
 
 Before each setup, spin each motor and check that it pushes air **down**. Motor spin direction depends on how the three motor wires are connected, so it can change when motors are swapped. To reverse a motor, disconnect the battery first, then swap any two of its three wires.
 
-Setup 1 was recorded before this numbering: `test_plan_updated.xlsx` lists its L2/L3 rows by the arm that really ran, so HTrain004–006 are arm 3 and HTrain007–009 are arm 2. Their recording folders keep the old `S1-L2`/`S1-L3` names and `Location` values; `motor_channel` in `meta.json` is the arm that ran.
+Setup 1 was recorded before this numbering. HTrain004–006 ran on arm 3 and HTrain007–009 on arm 2, but were first saved as L2 and L3. On 2026-11-07 their folders, `Location` and `Physical Run ID` were corrected to L3 and L2 with `python/dataset/fix_setup1_labels.py`. The old labels are kept in `meta.json` as `location_original` and `physical_run_id_original`. The sensor data was not touched. See [python/dataset/README.md](../dataset/README.md).
 
 ### Where recordings go
 ```
@@ -78,13 +82,38 @@ Setup 1 was recorded before this numbering: `test_plan_updated.xlsx` lists its L
         PTest001_S3-L1-C1/
             mic.csv  accel.csv  meta.json  (data.npz with --formats NPZ)
 ```
-Setup 1 is still in `recordings/20261103_150657/`; `progress.json` lists every run's folder.
+Every setup is in `recordings/Setup_N/`. `progress.json` lists every run's folder, and `recordings/manifest.csv` lists every run with its arm and sensor columns (rebuild it with `python/dataset/build_manifest.py` after recording).
 
 Setup 2 recordings can run up to ~182 s, with the motor off for up to ~2 s at the end. Trim them to 180 s when splitting into clips.
 
 `meta.json` holds the full plan row (Setup, Location, Motor, Prop, Class, Dataset, Role) plus `motor_channel`, throttle, duration, measured sample rates, and link health (`seq_gaps`, `time_gaps`, `corrupt_blocks`). The sensors that belong to the running motor are mic/accel number `motor_channel`.
 
 `recordings/` is git-ignored: the full plan is ~3 GB of CSV. Copy the session folders to the team drive instead of committing them.
+
+## Recording a setup again (new session)
+
+`--session NAME` records the plan again into `recordings/sessions/NAME/` with its own `progress.json`.
+The original recordings are never touched. Each run uses the duration of its original run
+(Setups 1 and 2: 180 s, Setup 3: 90 s) unless you pass `--duration`, and `meta.json` gets `"session": "NAME"`.
+
+1. Mount the setup's hardware exactly as in the plan (motor + prop per arm, from `test_plan_updated.xlsx`).
+   Arms go 1-3-2-4 around the frame. Check airflow with `check_air_direction.py`. Use a charged battery.
+2. Record one setup at a time (same session name for the whole day or campaign):
+   ```
+   uv run --no-project --with openpyxl --with pymavlink --with pyserial --with numpy --with matplotlib python python/software_integration/plan_runner_gui.py --session s2 --auto-setup 1
+   ```
+3. After each setup, check it:
+   ```
+   uv run --no-project --with openpyxl python python/dataset/build_manifest.py --session s2
+   uv run --no-project --with openpyxl python python/dataset/validate_recordings.py --session s2
+   uv run --no-project --with openpyxl --with numpy --with pandas --with scipy python python/dataset/compare_sessions.py --session s2
+   ```
+   `compare_sessions.py` compares every run with its original (RPM, loudest mic, mic and vibration level,
+   duration, gaps). Look at every WARN line before you unmount: it is the cheap moment to redo a run
+   (`--session s2 --redo-ids <ID>` replaces only the session's copy).
+
+Keep the dataset split: a new recording of a Test group (S1-L4, S2-L4, all of Setup 3) stays Test.
+The `session` column in each manifest tells the copies apart.
 
 ## Quick motor checks (`motor_test_runnerF.py`)
 
